@@ -1,0 +1,191 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestInitAndPrepareSample(t *testing.T) {
+	project := filepath.Join(t.TempDir(), "llm-comparison")
+	if err := initProject(project, strings.NewReader("\n\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(project, ".katabira")); !os.IsNotExist(err) {
+		t.Fatalf(".katabira exists after init: %v", err)
+	}
+	nodes, err := discover(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 7 {
+		t.Fatalf("got %d nodes, want 7", len(nodes))
+	}
+	if err := loadNodes(nodes); err != nil {
+		t.Fatal(err)
+	}
+	checks := map[string][]string{
+		"criteria":       nil,
+		"gemini":         {"criteria"},
+		"claude":         {"criteria"},
+		"gpt":            {"criteria"},
+		"synthesis":      {"claude", "gemini", "gpt"},
+		"prepare-report": {"criteria"},
+		"write-report":   {"prepare-report", "synthesis"},
+	}
+	for id, want := range checks {
+		if !slices.Equal(nodes[id].Deps, want) {
+			t.Errorf("%s deps = %v, want %v", id, nodes[id].Deps, want)
+		}
+	}
+	if nodes["criteria"].Schema == "" || nodes["prepare-report"].Schema == "" {
+		t.Fatal("output schemas were not loaded")
+	}
+	if nodes["write-report"].Meta.AllowedTools != "write_report" {
+		t.Fatal("write-report tool declaration was not loaded")
+	}
+}
+
+func TestSkillSubtreeIsNotNode(t *testing.T) {
+	project := t.TempDir()
+	files := map[string]string{
+		"nodes/sample/criteria/SKILL.md":          "---\nname: criteria\ndescription: test\n---\nbody",
+		"nodes/sample/criteria/prepare-report.sh": "echo not-a-node",
+		"nodes/sample/real.sh":                    "echo a-node",
+	}
+	for path, content := range files {
+		full := filepath.Join(project, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodes, err := discover(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || nodes["prepare-report"] != nil || nodes["criteria"] == nil || nodes["real"] == nil {
+		t.Fatalf("wrong discovery: %v", nodes)
+	}
+}
+
+func TestPrepareReportShell(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is not installed")
+	}
+	project := filepath.Join(t.TempDir(), "project")
+	if err := initProject(project, strings.NewReader("\n\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := discover(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loadNodes(nodes); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(project, ".katabira", "runs", "test-run")
+	criteriaDir := filepath.Join(runDir, "nodes", "criteria")
+	shellDir := filepath.Join(runDir, "nodes", "prepare-report")
+	for _, dir := range []string{criteriaDir, shellDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reportDir := "reports/example with spaces"
+	result := nodeResult{Status: "success", Output: json.RawMessage(`{"report_dir":"` + reportDir + `"}`)}
+	if err := writeJSON(filepath.Join(criteriaDir, "result.json"), result); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := render(nodes["prepare-report"].Source, func(id string) (string, error) {
+		return filepath.Join(criteriaDir, "result.json"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shellDir, "rendered.sh"), []byte(prepared.Text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := runShell(context.Background(), project, shellDir, prepared.Text, nodes["prepare-report"].Schema)
+	if got.Status != "success" {
+		t.Fatalf("shell result: %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(project, reportDir)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunPersistsFailureAndSkipsDependents(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "")
+	project := filepath.Join(t.TempDir(), "project")
+	if err := initProject(project, strings.NewReader("\n\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	if err := runProject(context.Background(), project, strings.NewReader("比較してください"), &output); err == nil {
+		t.Fatal("run without API key unexpectedly succeeded")
+	}
+	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("run directory: %v, %v", runs, err)
+	}
+	runDir := filepath.Join(project, ".katabira", "runs", runs[0].Name())
+	data, err := os.ReadFile(filepath.Join(runDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]string
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state["criteria"] != "failed" || state["prepare-report"] != "skipped" || state["write-report"] != "skipped" {
+		t.Fatalf("unexpected state: %v", state)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "nodes", "write-report", "result.json")); err != nil {
+		t.Fatalf("skipped result was not persisted: %v", err)
+	}
+}
+
+func TestResumeReusesSuccessfulNodes(t *testing.T) {
+	project := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(project, "nodes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"katabira.yml": "name: test\ndefault_agent:\n  provider: gemini\n  model: unused\n",
+		"nodes/a.sh":   "#!/bin/sh\nprintf '{\"status\":\"success\",\"output\":{\"value\":1}}' > \"$KATABIRA_RESULT_FILE\"\n",
+		"nodes/b.sh":   "#!/bin/sh\n# {{ ref('a') }}\nexit 1\n",
+	}
+	for path, content := range files {
+		if err := os.WriteFile(filepath.Join(project, path), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var output strings.Builder
+	if err := runProject(context.Background(), project, strings.NewReader("request"), &output); err == nil {
+		t.Fatal("initial run unexpectedly succeeded")
+	}
+	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("run directory: %v, %v", runs, err)
+	}
+	files["nodes/b.sh"] = "#!/bin/sh\n# {{ ref('a') }}\nprintf '{\"status\":\"success\",\"output\":{\"value\":2}}' > \"$KATABIRA_RESULT_FILE\"\n"
+	if err := os.WriteFile(filepath.Join(project, "nodes/b.sh"), []byte(files["nodes/b.sh"]), 0644); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := runProjectWithResume(context.Background(), project, strings.NewReader(""), &output, runs[0].Name()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "a: reused") || !strings.Contains(output.String(), "b: success") {
+		t.Fatalf("resume output: %s", output.String())
+	}
+}
