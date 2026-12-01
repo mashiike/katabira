@@ -128,9 +128,9 @@ func parseRule(token string, forDeny bool) (permissionRule, error) {
 		if hasPattern {
 			return permissionRule{}, fmt.Errorf("rule %q: use Read(%s) to limit what %s can see", token, pattern, name)
 		}
-	case "ReadNodeResult":
+	case "ReadNodeResult", "WebFetch", "WebSearch":
 		if hasPattern {
-			return permissionRule{}, fmt.Errorf("rule %q: ReadNodeResult takes no pattern", token)
+			return permissionRule{}, fmt.Errorf("rule %q: %s takes no pattern", token, name)
 		}
 	default:
 		return permissionRule{}, fmt.Errorf("unknown tool %q in rule %q", name, token)

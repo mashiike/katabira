@@ -56,6 +56,13 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
+	if policy.hasTool("WebFetch", "WebSearch") {
+		webTools, err := providerWebTools(ctx, provider, modelName, policy.hasTool("WebSearch"), policy.hasTool("WebFetch"))
+		if err != nil {
+			return nodeResult{Status: "failed", Remarks: err.Error()}
+		}
+		tools = append(tools, webTools...)
+	}
 	if len(n.Deps) > 0 {
 		readTool, err := functiontool.New(functiontool.Config{
 			Name:        "ReadNodeResult",
