@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,11 +26,18 @@ import (
 )
 
 type projectConfig struct {
-	Name         string `yaml:"name"`
-	DefaultAgent struct {
+	Name           string `yaml:"name"`
+	DefaultProfile string `yaml:"default_profile,omitempty"`
+	DefaultAgent   struct {
 		Provider string `yaml:"provider"`
 		Model    string `yaml:"model"`
 	} `yaml:"default_agent"`
+	Permissions struct {
+		Deny []string `yaml:"deny,omitempty"`
+	} `yaml:"permissions,omitempty"`
+	BashEnvs []string `yaml:"bash-envs,omitempty"`
+
+	denyRules []permissionRule
 }
 
 type skillMeta struct {
@@ -40,17 +48,20 @@ type skillMeta struct {
 		Provider string `yaml:"provider"`
 		Model    string `yaml:"model"`
 	} `yaml:"agent"`
+	Metadata struct {
+		BashEnvs []string `yaml:"bash-envs"`
+	} `yaml:"metadata"`
 }
 
 type node struct {
-	ID          string
-	Path        string
-	Kind        string
-	Source      string
-	Deps        []string
-	Schema      string
-	Meta        skillMeta
-	PrepareConf map[string]string
+	ID         string
+	Path       string
+	Kind       string
+	Source     string
+	Deps       []string
+	Schema     string
+	Meta       skillMeta
+	AllowRules []permissionRule
 }
 
 type nodeResult struct {
@@ -124,22 +135,26 @@ func loadNodes(nodes map[string]*node) error {
 				return fmt.Errorf("%s: name must match directory and description is required", n.Path)
 			}
 			n.Meta, n.Source = meta, body
+			tokens, err := splitRuleList(meta.AllowedTools)
+			if err != nil {
+				return fmt.Errorf("%s allowed-tools: %w", n.Path, err)
+			}
+			if n.AllowRules, err = parseRules(tokens, false); err != nil {
+				return fmt.Errorf("%s allowed-tools: %w", n.Path, err)
+			}
 			n.Schema, err = outputSchema(body)
 			if err != nil {
 				return fmt.Errorf("%s: %w", n.Path, err)
 			}
 		}
-		prepared, err := render(n.Source, func(id string) (string, error) {
-			if nodes[id] == nil {
-				return "", fmt.Errorf("unknown ref %q", id)
-			}
-			return "__ref_" + id + "__", nil
-		})
+		prepared, err := parseTemplate(n.Source, nodeTemplate)
 		if err != nil {
 			return fmt.Errorf("prepare %s: %w", n.ID, err)
 		}
-		n.PrepareConf = prepared.Config
-		for _, id := range prepared.Refs {
+		for _, id := range prepared.refs {
+			if nodes[id] == nil {
+				return fmt.Errorf("prepare %s: unknown ref %q", n.ID, id)
+			}
 			if id == n.ID {
 				return fmt.Errorf("node %s references itself", id)
 			}
@@ -148,9 +163,6 @@ func loadNodes(nodes map[string]*node) error {
 			}
 		}
 		slices.Sort(n.Deps)
-		if n.Kind == "shell" {
-			n.Schema = prepared.Config["output_schema"]
-		}
 		if n.Schema != "" {
 			if err := validateSchemaDefinition(n.Schema); err != nil {
 				return fmt.Errorf("%s output schema: %w", n.ID, err)
@@ -261,11 +273,30 @@ func validateOutput(rawSchema string, output json.RawMessage) error {
 	return schema.Validate(bytes.NewReader(output))
 }
 
+func parseProjectConfig(data []byte) (projectConfig, error) {
+	var cfg projectConfig
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return projectConfig{}, err
+	}
+	rules, err := parseRules(cfg.Permissions.Deny, true)
+	if err != nil {
+		return projectConfig{}, fmt.Errorf("permissions.deny: %w", err)
+	}
+	cfg.denyRules = rules
+	return cfg, nil
+}
+
 func runProject(ctx context.Context, project string, input io.Reader, stdout io.Writer) error {
 	return runProjectWithResume(ctx, project, input, stdout, "")
 }
 
 func runProjectWithResume(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID string) error {
+	return runProjectWithOptions(ctx, project, input, stdout, resumeID, "", "")
+}
+
+func runProjectWithOptions(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName string) error {
 	project, err := filepath.Abs(project)
 	if err != nil {
 		return err
@@ -274,9 +305,18 @@ func runProjectWithResume(ctx context.Context, project string, input io.Reader, 
 	if err != nil {
 		return err
 	}
-	var cfg projectConfig
-	if err := yaml.Unmarshal(configData, &cfg); err != nil {
+	cfg, err := parseProjectConfig(configData)
+	if err != nil {
+		return fmt.Errorf("katabira.yml: %w", err)
+	}
+	profile, err := loadSelectedProfile(project, profilesPath, profileName, cfg.DefaultProfile)
+	if err != nil {
 		return err
+	}
+	selectedProfilePath := ""
+	if profile != nil {
+		ctx = withSelectedProfile(ctx, profile)
+		selectedProfilePath = profile.Path
 	}
 	nodes, err := discover(project)
 	if err != nil {
@@ -366,7 +406,22 @@ func runProjectWithResume(ctx context.Context, project string, input io.Reader, 
 				break
 			}
 		}
-		if !blocked {
+		var changedProtected []string
+		if !blocked && n.Kind == "skill" {
+			written := slices.Sorted(maps.Keys(results))
+			before, err := protectedDigest(project, runDir, written, selectedProfilePath)
+			if err != nil {
+				return err
+			}
+			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, results, cfg, string(request))
+			after, err := protectedDigest(project, runDir, written, selectedProfilePath)
+			if err != nil {
+				return err
+			}
+			if changedProtected = diffDigest(before, after); len(changedProtected) > 0 {
+				result = nodeResult{Status: "failed", Remarks: "node changed protected files: " + strings.Join(changedProtected, ", ")}
+			}
+		} else if !blocked {
 			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, results, cfg, string(request))
 		}
 		results[id] = result
@@ -378,6 +433,10 @@ func runProjectWithResume(ctx context.Context, project string, input io.Reader, 
 			return err
 		}
 		fmt.Fprintf(stdout, "%s: %s\n", id, result.Status)
+		if len(changedProtected) > 0 {
+			fmt.Fprintf(stdout, "run: %s\n", runDir)
+			return fmt.Errorf("node %s changed protected files (%s); workflow stopped", id, strings.Join(changedProtected, ", "))
+		}
 	}
 	fmt.Fprintf(stdout, "run: %s\n", runDir)
 	for _, result := range results {
@@ -411,9 +470,6 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 	}
 	if err := os.WriteFile(filepath.Join(nodeDir, "rendered"+ext), []byte(rendered.Text), 0600); err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
-	}
-	if rendered.Config["if"] == "false" {
-		return nodeResult{Status: "skipped", Remarks: "config('if', 'false')"}
 	}
 	if n.Kind == "shell" {
 		return runShell(ctx, project, nodeDir, rendered.Text, n.Schema)

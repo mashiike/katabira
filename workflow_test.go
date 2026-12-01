@@ -44,10 +44,10 @@ func TestInitAndPrepareSample(t *testing.T) {
 			t.Errorf("%s deps = %v, want %v", id, nodes[id].Deps, want)
 		}
 	}
-	if nodes["criteria"].Schema == "" || nodes["prepare-report"].Schema == "" {
-		t.Fatal("output schemas were not loaded")
+	if nodes["criteria"].Schema == "" || nodes["prepare-report"].Schema != "" {
+		t.Fatal("unexpected output schemas")
 	}
-	if nodes["write-report"].Meta.AllowedTools != "write_report" {
+	if nodes["write-report"].Meta.AllowedTools != "Edit(reports/**)" || len(nodes["write-report"].AllowRules) != 1 {
 		t.Fatal("write-report tool declaration was not loaded")
 	}
 }

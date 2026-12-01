@@ -16,7 +16,7 @@ func main() {
 
 func runMain(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: katabira init [directory] | katabira run [-project directory]")
+		return fmt.Errorf("usage: katabira init [directory] | katabira run [-project directory] [-profiles file] [-profile name]")
 	}
 	switch args[0] {
 	case "init":
@@ -31,6 +31,8 @@ func runMain(ctx context.Context, args []string) error {
 	case "run":
 		flags := flag.NewFlagSet("run", flag.ContinueOnError)
 		project := flags.String("project", ".", "project directory")
+		profiles := flags.String("profiles", "", "profiles YAML file or directory (default: <project>/profiles.yml)")
+		profile := flags.String("profile", "", "profile name (default: katabira.yml default_profile or main)")
 		resume := flags.String("resume", "", "resume a run ID, reusing successful node results")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -38,7 +40,7 @@ func runMain(ctx context.Context, args []string) error {
 		if flags.NArg() != 0 {
 			return fmt.Errorf("unexpected arguments: %v", flags.Args())
 		}
-		return runProjectWithResume(ctx, *project, os.Stdin, os.Stdout, *resume)
+		return runProjectWithOptions(ctx, *project, os.Stdin, os.Stdout, *resume, *profiles, *profile)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
