@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -140,6 +141,13 @@ func runAgent(ctx context.Context, r *runner.Runner, sessionID, input string, tr
 		}
 		if _, err := fmt.Fprintln(trace, string(data)); err != nil {
 			return nodeResult{Status: "failed", Remarks: "trace: " + err.Error()}
+		}
+		if event.LLMResponse.Content != nil {
+			for _, part := range event.LLMResponse.Content.Parts {
+				if part.FunctionCall != nil {
+					slog.Info("tool called", "node", filepath.Base(nodeDir), "tool", part.FunctionCall.Name)
+				}
+			}
 		}
 		if event.IsFinalResponse() && event.LLMResponse.Content != nil {
 			var text strings.Builder

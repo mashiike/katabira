@@ -4,12 +4,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	if err := runMain(context.Background(), os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "katabira:", err)
+		slog.Error("katabira failed", "error", err.Error())
 		os.Exit(1)
 	}
 }

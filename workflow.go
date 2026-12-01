@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -383,8 +384,11 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 			}
 		}
 	}
+	runID := runIDFromDir(runDir)
+	slog.Info("run started", "run_id", runID, "run_dir", runDir, "resume", resumeID != "", "nodes", order)
 	for _, id := range order {
 		if state[id] == "success" {
+			slog.Info("node reused", "run_id", runID, "node", id)
 			fmt.Fprintf(stdout, "%s: reused\n", id)
 			continue
 		}
@@ -405,6 +409,10 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 				result = nodeResult{Status: "skipped", Remarks: "dependency " + dep + " did not succeed"}
 				break
 			}
+		}
+		started := time.Now()
+		if !blocked {
+			slog.Info("node started", "run_id", runID, "node", id, "kind", n.Kind)
 		}
 		var changedProtected []string
 		if !blocked && n.Kind == "skill" {
@@ -432,6 +440,7 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 		if err := writeJSON(filepath.Join(runDir, "state.json"), state); err != nil {
 			return err
 		}
+		logNodeResult(runID, id, n.Kind, result, time.Since(started), blocked)
 		fmt.Fprintf(stdout, "%s: %s\n", id, result.Status)
 		if len(changedProtected) > 0 {
 			fmt.Fprintf(stdout, "run: %s\n", runDir)
@@ -439,12 +448,36 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 		}
 	}
 	fmt.Fprintf(stdout, "run: %s\n", runDir)
-	for _, result := range results {
-		if result.Status == "failed" {
-			return errors.New("workflow failed; see run artifacts")
+	var failed []string
+	for _, id := range order {
+		if results[id].Status == "failed" {
+			failed = append(failed, id)
 		}
 	}
+	if len(failed) > 0 {
+		slog.Error("run finished", "run_id", runID, "status", "failed", "failed_nodes", failed)
+		return errors.New("workflow failed; see run artifacts")
+	}
+	slog.Info("run finished", "run_id", runID, "status", "success")
 	return nil
+}
+
+func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Duration, skipped bool) {
+	attrs := []any{"run_id", runID, "node", id, "kind", kind, "status", result.Status}
+	if !skipped {
+		attrs = append(attrs, "elapsed", elapsed.Round(time.Millisecond).String())
+	}
+	if result.Remarks != "" {
+		attrs = append(attrs, "remarks", result.Remarks)
+	}
+	switch result.Status {
+	case "failed":
+		slog.Error("node finished", attrs...)
+	case "skipped", "skip_downstream":
+		slog.Warn("node finished", attrs...)
+	default:
+		slog.Info("node finished", attrs...)
+	}
 }
 
 func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, nodes map[string]*node, results map[string]nodeResult, cfg projectConfig, input string) nodeResult {
