@@ -30,6 +30,9 @@ func TestInitAndPrepareSample(t *testing.T) {
 	if err := loadNodes(nodes); err != nil {
 		t.Fatal(err)
 	}
+	if err := loadNodeSchemas(project, nodes); err != nil {
+		t.Fatal(err)
+	}
 	checks := map[string][]string{
 		"criteria":       nil,
 		"gemini":         {"criteria"},
@@ -44,8 +47,13 @@ func TestInitAndPrepareSample(t *testing.T) {
 			t.Errorf("%s deps = %v, want %v", id, nodes[id].Deps, want)
 		}
 	}
-	if nodes["criteria"].Schema == "" || nodes["prepare-report"].Schema != "" {
-		t.Fatal("unexpected output schemas")
+	for id := range checks {
+		if nodes[id].Schema == "" {
+			t.Errorf("%s has no output schema", id)
+		}
+	}
+	if enforcedSchema(nodes["criteria"]) == "" || enforcedSchema(nodes["prepare-report"]) != "" {
+		t.Fatal("only skill node schemas should be enforced")
 	}
 	if nodes["write-report"].Meta.AllowedTools != "Edit(reports/**)" || len(nodes["write-report"].AllowRules) != 1 {
 		t.Fatal("write-report tool declaration was not loaded")
@@ -114,7 +122,7 @@ func TestPrepareReportShell(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(shellDir, "rendered.sh"), []byte(prepared.Text), 0600); err != nil {
 		t.Fatal(err)
 	}
-	got := runShell(context.Background(), project, shellDir, prepared.Text, nodes["prepare-report"].Schema)
+	got := runShell(context.Background(), project, shellDir, prepared.Text)
 	if got.Status != "success" {
 		t.Fatalf("shell result: %+v", got)
 	}

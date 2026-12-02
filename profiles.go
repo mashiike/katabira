@@ -59,14 +59,16 @@ func profileFromContext(ctx context.Context) *selectedProfile {
 func loadSelectedProfile(project, path, name, defaultName string) (*selectedProfile, error) {
 	explicitPath := path != ""
 	if path == "" {
-		path = filepath.Join(project, "profiles.yml")
+		path = project
 	}
 	absolutePath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
 	if info, err := os.Stat(absolutePath); err == nil && info.IsDir() {
-		absolutePath = filepath.Join(absolutePath, "profiles.yml")
+		if absolutePath, err = resolveYAMLPath(absolutePath, "profiles"); err != nil {
+			return nil, err
+		}
 	}
 	data, err := os.ReadFile(absolutePath)
 	if os.IsNotExist(err) && !explicitPath && name == "" && defaultName == "" {

@@ -11,7 +11,6 @@ require (
 	github.com/expr-lang/expr v1.18.1
 	github.com/openai/openai-go/v3 v3.82.0
 	github.com/santhosh-tekuri/jsonschema v1.2.4
-	github.com/yuin/goldmark v1.8.7
 	go.uber.org/mock v0.6.0
 	golang.org/x/net v0.61.0
 	google.golang.org/adk/v2 v2.7.1

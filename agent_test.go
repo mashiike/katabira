@@ -174,3 +174,47 @@ func TestRunStopsWhenSkillChangesProtectedFiles(t *testing.T) {
 		t.Fatalf("state = %v", state)
 	}
 }
+
+func TestRunSkillGivesAndEnforcesOutputSchema(t *testing.T) {
+	schema, err := outputJSONSchema([]outputField{{Name: "summary", Type: "string"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name   string
+		final  string
+		status string
+	}{
+		{"スキーマどおり", `{"status":"success","output":{"summary":"ok"}}`, "success"},
+		{"型違い", `{"status":"success","output":{"summary":1}}`, "failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			project := writeProject(t, map[string]string{"nodes/x.sh": "echo x\n"})
+			scriptedModel(t, func(t *testing.T, req *model.LLMRequest) *genai.Content {
+				var instruction strings.Builder
+				if req.Config != nil && req.Config.SystemInstruction != nil {
+					for _, part := range req.Config.SystemInstruction.Parts {
+						instruction.WriteString(part.Text)
+					}
+				}
+				if !strings.Contains(instruction.String(), schema) {
+					t.Errorf("system instruction does not contain the output schema:\n%s", instruction.String())
+				}
+				return finalJSON(tt.final)(t, req)
+			})
+			var cfg projectConfig
+			cfg.DefaultAgent.Provider, cfg.DefaultAgent.Model = "gemini", "m"
+			n := &node{ID: "summarize", Kind: "skill", Meta: skillMeta{Name: "summarize", Description: "d"}, Schema: schema}
+			runDir := filepath.Join(project, ".katabira", "runs", "r1")
+			nodeDir := filepath.Join(runDir, "nodes", "summarize")
+			if err := os.MkdirAll(nodeDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			got := runSkill(t.Context(), project, runDir, nodeDir, n, "summarize", cfg, "go")
+			if got.Status != tt.status {
+				t.Fatalf("result = %+v, want status %s", got, tt.status)
+			}
+		})
+	}
+}

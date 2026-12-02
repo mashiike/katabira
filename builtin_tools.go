@@ -476,7 +476,7 @@ func protectedDigest(project, runDir string, completed []string, profilePath str
 		digest[rel] = info.Mode().Perm().String() + ":" + hex.EncodeToString(sum[:])
 		return nil
 	}
-	for _, name := range []string{"katabira.yml", "katabira.yaml", ".mcp.json", "profiles.yml"} {
+	for _, name := range []string{"katabira.yml", "katabira.yaml", ".mcp.json", "profiles.yml", "profiles.yaml"} {
 		if err := add(filepath.Join(project, name)); err != nil {
 			return nil, err
 		}

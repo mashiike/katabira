@@ -111,53 +111,58 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 	return nil
 }
 
-func skill(name, description, schema, body string) string {
-	return fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n```json output-schema\n%s\n```\n\n%s\n", name, description, schema, body)
+func skill(name, description, body string) string {
+	return fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", name, description, body)
 }
 
-func skillWithAllowedTools(name, description, allowedTools, schema, body string) string {
-	return strings.Replace(skill(name, description, schema, body), "\n---\n\n", "\nallowed-tools: "+allowedTools+"\n---\n\n", 1)
+func skillWithAllowedTools(name, description, allowedTools, body string) string {
+	return strings.Replace(skill(name, description, body), "\n---\n\n", "\nallowed-tools: "+allowedTools+"\n---\n\n", 1)
 }
 
-const criteriaSchema = `{
-  "type": "object",
-  "required": ["request", "criteria", "report_dir"],
-  "properties": {
-    "request": {"type": "string", "minLength": 1},
-    "criteria": {"type": "array", "minItems": 1, "items": {"type": "string"}},
-    "report_dir": {"type": "string", "minLength": 1}
-  },
-  "additionalProperties": false
-}`
-
-const researchSchema = `{
-  "type": "object",
-  "required": ["model", "findings"],
-  "properties": {
-    "model": {"type": "string"},
-    "findings": {"type": "array", "minItems": 1, "items": {"type": "string"}}
-  },
-  "additionalProperties": false
-}`
-
-const synthesisSchema = `{
-  "type": "object",
-  "required": ["comparison"],
-  "properties": {"comparison": {"type": "string", "minLength": 1}},
-  "additionalProperties": false
-}`
-
-const reportSchema = `{
-  "type": "object",
-  "required": ["report_path"],
-  "properties": {"report_path": {"type": "string", "minLength": 1}},
-  "additionalProperties": false
-}`
+const sampleSchema = `nodes:
+  - name: criteria
+    output:
+      - name: request
+        type: string
+        description: 依頼の要約
+      - name: criteria
+        type: array
+        items: string
+        description: 比較条件
+      - name: report_dir
+        type: string
+        description: reports/ 配下のレポート保存先
+  - name: gemini
+    output: &research
+      - name: model
+        type: string
+      - name: findings
+        type: array
+        items: string
+  - name: claude
+    output: *research
+  - name: gpt
+    output: *research
+  - name: synthesis
+    output:
+      - name: comparison
+        type: string
+        description: 比較条件ごとの差をまとめた Markdown
+  - name: prepare-report
+    output:
+      - name: report_dir
+        type: string
+  - name: write-report
+    output:
+      - name: report_path
+        type: string
+        description: Write ツールが返したレポートのパス
+`
 
 func sampleFiles() map[string]string {
 	files := map[string]string{}
 	root := "nodes/sample/"
-	files[root+"criteria/SKILL.md"] = skill("criteria", "入力からLLMの比較条件とレポート保存先を決める", criteriaSchema, `入力された依頼を整理し、request、比較条件、report_dir を決めてください。
+	files[root+"criteria/SKILL.md"] = skill("criteria", "入力からLLMの比較条件とレポート保存先を決める", `入力された依頼を整理し、request、比較条件、report_dir を決めてください。
 report_dir は reports/ 配下の相対パスにしてください。入力に保存先の指定があれば、それを reports/ 配下に置いた名前を選んでください。
 report_dir は shell でディレクトリ作成に使われ、レポートはその中に書き込まれます。`)
 	for _, item := range []struct{ id, subject string }{
@@ -165,18 +170,19 @@ report_dir は shell でディレクトリ作成に使われ、レポートは�
 		{"claude", "Anthropic Claude"},
 		{"gpt", "OpenAI GPT"},
 	} {
-		files[root+item.id+"/SKILL.md"] = skill(item.id, item.subject+"を比較条件に沿って調べる", researchSchema,
+		files[root+item.id+"/SKILL.md"] = skill(item.id, item.subject+"を比較条件に沿って調べる",
 			"比較条件のノード実行 ID: {{ ref('criteria') }}\n\n"+
 				"ReadNodeResult で request と criteria を取得し、"+item.subject+" について比較条件ごとの特徴を整理してください。\n"+
 				"このサンプルは事前学習済み知識を使います。確証のない最新情報は断定せず、情報の限界も findings に含めてください。")
 	}
-	files[root+"synthesis/SKILL.md"] = skill("synthesis", "Gemini、Claude、GPT の調査結果を統合する", synthesisSchema, `次の三つの調査結果を ReadNodeResult で取得してください。
+	files[root+"synthesis/SKILL.md"] = skill("synthesis", "Gemini、Claude、GPT の調査結果を統合する", `次の三つの調査結果を ReadNodeResult で取得してください。
 
 - Gemini: {{ ref('gemini') }}
 - Claude: {{ ref('claude') }}
 - GPT: {{ ref('gpt') }}
 
 比較条件ごとの差を Markdown の comparison にまとめてください。`)
+	files[root+"schema.yml"] = sampleSchema
 	files[root+"prepare-report.sh"] = `#!/bin/sh
 set -eu
 
@@ -185,7 +191,7 @@ report_dir=$(jq -er '.output.report_dir | select(type == "string" and length > 0
 mkdir -p -- "$report_dir"
 jq -n --arg dir "$report_dir" '{status:"success", output:{report_dir:$dir}}' > "$KATABIRA_RESULT_FILE"
 `
-	files[root+"write-report/SKILL.md"] = skillWithAllowedTools("write-report", "統合結果をレポートとして保存する", "Edit(reports/**)", reportSchema, `次の二つのノード結果を ReadNodeResult で取得してください。
+	files[root+"write-report/SKILL.md"] = skillWithAllowedTools("write-report", "統合結果をレポートとして保存する", "Edit(reports/**)", `次の二つのノード結果を ReadNodeResult で取得してください。
 
 - 比較結果: {{ ref('synthesis') }}
 - 保存先の準備結果: {{ ref('prepare-report') }}

@@ -50,6 +50,8 @@ var builtinDenyTokens = []string{
 	"Edit(/.mcp.json)",
 	"Read(/profiles.yml)",
 	"Edit(/profiles.yml)",
+	"Read(/profiles.yaml)",
+	"Edit(/profiles.yaml)",
 	"Read(/.katabira/**)",
 }
 

@@ -92,8 +92,11 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 		"Use ReadNodeResult for each referenced upstream node. " +
 		"Your final response must be ONLY a JSON object with keys status, output, and optional remarks. " +
 		"Allowed status values: success, failed, skip_downstream. " +
-		"For success, output must match the JSON Schema in the output-schema block when present. " +
+		"For success, output must be a JSON object. " +
 		"Do not wrap the final JSON in Markdown fences."
+	if n.Schema != "" {
+		instruction += "\n\nThe output object must match this JSON Schema:\n" + n.Schema
+	}
 	a, err := llmagent.New(llmagent.Config{
 		Name:        strings.ReplaceAll(n.ID, "-", "_"),
 		Description: n.Meta.Description,

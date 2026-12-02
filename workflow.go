@@ -20,9 +20,6 @@ import (
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema"
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/text"
 	"gopkg.in/yaml.v3"
 )
 
@@ -143,10 +140,6 @@ func loadNodes(nodes map[string]*node) error {
 			if n.AllowRules, err = parseRules(tokens, false); err != nil {
 				return fmt.Errorf("%s allowed-tools: %w", n.Path, err)
 			}
-			n.Schema, err = outputSchema(body)
-			if err != nil {
-				return fmt.Errorf("%s: %w", n.Path, err)
-			}
 		}
 		prepared, err := parseTemplate(n.Source, nodeTemplate)
 		if err != nil {
@@ -164,11 +157,6 @@ func loadNodes(nodes map[string]*node) error {
 			}
 		}
 		slices.Sort(n.Deps)
-		if n.Schema != "" {
-			if err := validateSchemaDefinition(n.Schema); err != nil {
-				return fmt.Errorf("%s output schema: %w", n.ID, err)
-			}
-		}
 	}
 	_, err := topoOrder(nodes)
 	return err
@@ -188,32 +176,6 @@ func splitSkill(source string) (skillMeta, string, error) {
 		return meta, "", err
 	}
 	return meta, source[end+5:], nil
-}
-
-func outputSchema(body string) (string, error) {
-	var found string
-	source := []byte(body)
-	doc := goldmark.DefaultParser().Parse(text.NewReader(source))
-	err := ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-		if !entering {
-			return ast.WalkContinue, nil
-		}
-		block, ok := n.(*ast.FencedCodeBlock)
-		if !ok || block.Info == nil || strings.TrimSpace(string(block.Info.Text(source))) != "json output-schema" {
-			return ast.WalkContinue, nil
-		}
-		if found != "" {
-			return ast.WalkStop, fmt.Errorf("multiple output-schema blocks")
-		}
-		var content bytes.Buffer
-		for i := 0; i < block.Lines().Len(); i++ {
-			line := block.Lines().At(i)
-			content.Write(line.Value(source))
-		}
-		found = strings.TrimSpace(content.String())
-		return ast.WalkContinue, nil
-	})
-	return found, err
 }
 
 func topoOrder(nodes map[string]*node) ([]string, error) {
@@ -248,15 +210,6 @@ func topoOrder(nodes map[string]*node) ([]string, error) {
 		}
 	}
 	return order, nil
-}
-
-func validateSchemaDefinition(raw string) error {
-	c := jsonschema.NewCompiler()
-	if err := c.AddResource("schema.json", strings.NewReader(raw)); err != nil {
-		return err
-	}
-	_, err := c.Compile("schema.json")
-	return err
 }
 
 func validateOutput(rawSchema string, output json.RawMessage) error {
@@ -302,13 +255,17 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 	if err != nil {
 		return err
 	}
-	configData, err := os.ReadFile(filepath.Join(project, "katabira.yml"))
+	configPath, err := resolveYAMLPath(project, "katabira")
+	if err != nil {
+		return err
+	}
+	configData, err := os.ReadFile(configPath)
 	if err != nil {
 		return err
 	}
 	cfg, err := parseProjectConfig(configData)
 	if err != nil {
-		return fmt.Errorf("katabira.yml: %w", err)
+		return fmt.Errorf("%s: %w", filepath.Base(configPath), err)
 	}
 	profile, err := loadSelectedProfile(project, profilesPath, profileName, cfg.DefaultProfile)
 	if err != nil {
@@ -324,6 +281,9 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 		return err
 	}
 	if err := loadNodes(nodes); err != nil {
+		return err
+	}
+	if err := loadNodeSchemas(project, nodes); err != nil {
 		return err
 	}
 	order, _ := topoOrder(nodes)
@@ -376,7 +336,7 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 				return fmt.Errorf("saved result for %s: %w", id, err)
 			}
 			if old.Status == "success" {
-				if err := validateNodeResult(old, nodes[id].Schema); err != nil {
+				if err := validateNodeResult(old, enforcedSchema(nodes[id])); err != nil {
 					return fmt.Errorf("saved result for %s: %w", id, err)
 				}
 				results[id] = old
@@ -505,14 +465,23 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
 	if n.Kind == "shell" {
-		return runShell(ctx, project, nodeDir, rendered.Text, n.Schema)
+		return runShell(ctx, project, nodeDir, rendered.Text)
 	}
 	return runSkill(ctx, project, runDir, nodeDir, n, rendered.Text, cfg, input)
 }
 
 func runIDFromDir(dir string) string { return filepath.Base(dir) }
 
-func runShell(ctx context.Context, project, nodeDir, script, schema string) nodeResult {
+// enforcedSchema returns the output schema checked against a node's result.
+// Shell node schemas are metadata and are not enforced.
+func enforcedSchema(n *node) string {
+	if n.Kind == "shell" {
+		return ""
+	}
+	return n.Schema
+}
+
+func runShell(ctx context.Context, project, nodeDir, script string) nodeResult {
 	resultPath := filepath.Join(nodeDir, "shell-result.json")
 	cmd := exec.CommandContext(ctx, "/bin/sh", filepath.Join(nodeDir, "rendered.sh"))
 	cmd.Dir = project
@@ -534,7 +503,7 @@ func runShell(ctx context.Context, project, nodeDir, script, schema string) node
 	if err := json.Unmarshal(data, &result); err != nil {
 		return nodeResult{Status: "failed", Remarks: "invalid shell result: " + err.Error()}
 	}
-	if err := validateNodeResult(result, schema); err != nil {
+	if err := validateNodeResult(result, ""); err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
 	return result
