@@ -374,16 +374,20 @@ func TestCheckBashBareAllowsAnyCommandButDenyStillApplies(t *testing.T) {
 
 func TestParseProjectConfig(t *testing.T) {
 	t.Parallel()
-	cfg, err := parseProjectConfig([]byte("name: x\ndefault_agent:\n  provider: gemini\n  model: m\npermissions:\n  deny:\n    - Read(.env*)\n    - Bash(rm *)\nbash-envs:\n  - GH_TOKEN\n"))
+	cfg, err := parseProjectConfig([]byte("config-version: v0\nname: x\nnodes:\n  +bash-envs: [GH_TOKEN]\npermissions:\n  deny:\n    - Read(.env*)\n    - Bash(rm *)\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.denyRules) != 2 || !slices.Equal(cfg.BashEnvs, []string{"GH_TOKEN"}) {
+	if len(cfg.denyRules) != 2 || !slices.Equal(cfg.Nodes.config.BashEnvs, []string{"GH_TOKEN"}) {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 	for _, bad := range []string{
-		"name: x\npermisions:\n  deny: [Read(.env)]\n",
-		"name: x\npermissions:\n  deny: [Glob]\n",
+		"config-version: v0\nname: x\npermisions:\n  deny: [Read(.env)]\n",
+		"config-version: v0\nname: x\npermissions:\n  deny: [Glob]\n",
+		"name: x\n",
+		"config-version: v1\nname: x\n",
+		"config-version: v0\nname: x\ndefault_agent:\n  provider: gemini\n",
+		"config-version: v0\nname: x\nnodes:\n  +providr: gemini\n",
 	} {
 		if _, err := parseProjectConfig([]byte(bad)); err == nil {
 			t.Errorf("%q: expected error", bad)

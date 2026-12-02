@@ -17,7 +17,15 @@ type profileFile struct {
 }
 
 type executionProfile struct {
+	Default   profileDefault             `yaml:"default"`
 	Providers map[string]providerProfile `yaml:"providers"`
+}
+
+// profileDefault is the provider and model a profile uses for nodes that no
+// other config sets, like a dbt target.
+type profileDefault struct {
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
 }
 
 type providerProfile struct {

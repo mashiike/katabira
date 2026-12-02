@@ -32,11 +32,7 @@ type readNodeResponse struct {
 }
 
 func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, rendered string, cfg projectConfig, input string) nodeResult {
-	provider, modelName, err := agentSelection(cfg, n.Meta)
-	if err != nil {
-		return nodeResult{Status: "failed", Remarks: err.Error()}
-	}
-	model, err := modelFactory(ctx, provider, modelName)
+	model, err := modelFactory(ctx, n.Config.Provider, n.Config.Model)
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
@@ -53,12 +49,12 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 			return nodeResult{Status: "failed", Remarks: err.Error()}
 		}
 	}
-	tools, err := builtinTools(policy, bashProcessEnv(cfg.BashEnvs, n.Meta.Metadata.BashEnvs, os.Environ()))
+	tools, err := builtinTools(policy, bashProcessEnv(n.Config.BashEnvs, os.Environ()))
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
 	if policy.hasTool("WebFetch", "WebSearch") {
-		webTools, err := providerWebTools(ctx, provider, modelName, policy.hasTool("WebSearch"), policy.hasTool("WebFetch"))
+		webTools, err := providerWebTools(ctx, n.Config.Provider, n.Config.Model, policy.hasTool("WebSearch"), policy.hasTool("WebFetch"))
 		if err != nil {
 			return nodeResult{Status: "failed", Remarks: err.Error()}
 		}

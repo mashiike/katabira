@@ -20,8 +20,10 @@ type nodeSchemaFile struct {
 }
 
 type nodeSchema struct {
-	Name   string        `yaml:"name"`
-	Output []outputField `yaml:"output"`
+	Name        string        `yaml:"name"`
+	Description string        `yaml:"description"`
+	Config      nodeConfig    `yaml:"config"`
+	Output      []outputField `yaml:"output"`
 }
 
 type outputField struct {
@@ -71,8 +73,8 @@ func fileExists(path string) (bool, error) {
 }
 
 // loadNodeSchemas reads every .yml and .yaml file under nodes/ outside Skill
-// directories and sets each listed node's Schema to the JSON Schema built from
-// its output fields.
+// directories. It sets each listed node's SchemaConfig from config: and, when
+// output: is present, Schema to the JSON Schema built from its fields.
 func loadNodeSchemas(project string, nodes map[string]*node) error {
 	root := filepath.Join(project, "nodes")
 	definedIn := map[string]string{}
@@ -119,6 +121,13 @@ func loadNodeSchemas(project string, nodes map[string]*node) error {
 				return fmt.Errorf("%s: node %q is already defined in %s", rel, entry.Name, previous)
 			}
 			definedIn[entry.Name] = rel
+			n.SchemaConfig = entry.Config
+			if n.Kind == "shell" {
+				n.Description = entry.Description
+			}
+			if len(entry.Output) == 0 {
+				continue
+			}
 			schema, err := outputJSONSchema(entry.Output)
 			if err != nil {
 				return fmt.Errorf("%s: node %q: %w", rel, entry.Name, err)

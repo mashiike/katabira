@@ -388,7 +388,7 @@ func runBashCommand(ctx context.Context, dir, command string, env []string, time
 	return resp, nil
 }
 
-func bashProcessEnv(globalNames, nodeNames []string, environ []string) []string {
+func bashProcessEnv(names []string, environ []string) []string {
 	values := map[string]string{}
 	var order []string
 	for _, kv := range environ {
@@ -402,7 +402,7 @@ func bashProcessEnv(globalNames, nodeNames []string, environ []string) []string 
 		values[name] = value
 	}
 	wanted := map[string]bool{}
-	for _, list := range [][]string{defaultBashEnvs, globalNames, nodeNames} {
+	for _, list := range [][]string{defaultBashEnvs, names} {
 		for _, name := range list {
 			wanted[name] = true
 		}

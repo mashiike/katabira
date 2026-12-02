@@ -14,7 +14,6 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/config"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
-	"gopkg.in/yaml.v3"
 )
 
 func TestProviderSelection(t *testing.T) {
@@ -200,26 +199,6 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestAgentSelectionOverridesProviderAndModelAsPair(t *testing.T) {
-	var cfg projectConfig
-	cfg.DefaultAgent.Provider = "gemini"
-	cfg.DefaultAgent.Model = "gemini-model"
-	var meta skillMeta
-	provider, modelName, err := agentSelection(cfg, meta)
-	if err != nil || provider != "gemini" || modelName != "gemini-model" {
-		t.Fatalf("default selection: %q %q %v", provider, modelName, err)
-	}
-	meta.Agent.Provider = "claude"
-	if _, _, err := agentSelection(cfg, meta); err == nil {
-		t.Fatal("partial override was accepted")
-	}
-	meta.Agent.Model = "claude-model"
-	provider, modelName, err = agentSelection(cfg, meta)
-	if err != nil || provider != "claude" || modelName != "claude-model" {
-		t.Fatalf("override selection: %q %q %v", provider, modelName, err)
-	}
-}
-
 func TestOllamaUsesChatEndpointAndNeverForwardsOpenAIKey(t *testing.T) {
 	var path, authorization string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -254,12 +233,12 @@ func TestInitProviderChoice(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var cfg projectConfig
-			if err := yaml.Unmarshal(data, &cfg); err != nil {
+			cfg, err := parseProjectConfig(data)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.DefaultAgent.Provider != provider || cfg.DefaultAgent.Model != "model-id" {
-				t.Fatalf("config = %+v", cfg.DefaultAgent)
+			if cfg.Nodes.config.Provider != provider || cfg.Nodes.config.Model != "model-id" {
+				t.Fatalf("config = %+v", cfg.Nodes.config)
 			}
 		})
 	}

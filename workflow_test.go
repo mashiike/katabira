@@ -168,7 +168,7 @@ func TestResumeReusesSuccessfulNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"katabira.yml": "name: test\ndefault_agent:\n  provider: gemini\n  model: unused\n",
+		"katabira.yml": "config-version: v0\nname: test\nnodes:\n  +provider: gemini\n  +model: unused\n",
 		"nodes/a.sh":   "#!/bin/sh\nprintf '{\"status\":\"success\",\"output\":{\"value\":1}}' > \"$KATABIRA_RESULT_FILE\"\n",
 		"nodes/b.sh":   "#!/bin/sh\n# {{ ref('a') }}\nexit 1\n",
 	}
@@ -201,7 +201,7 @@ func TestResumeReusesSuccessfulNodes(t *testing.T) {
 func TestRunRendersTemplateTwiceWithExecute(t *testing.T) {
 	const success = `printf '{"status":"success","output":{"run":"%s"}}' {{ run_id | shell_quote }} > "$KATABIRA_RESULT_FILE"` + "\n"
 	project := writeProject(t, map[string]string{
-		"katabira.yml": "name: test\ndefault_agent:\n  provider: gemini\n  model: m\n",
+		"katabira.yml": "config-version: v0\nname: test\nnodes:\n  +provider: gemini\n  +model: m\n",
 		"nodes/a.sh":   success,
 		"nodes/b.sh":   "{% if execute %}test -f {{ ref('a') | shell_quote }}\n{% endif %}" + success,
 		"nodes/c.sh":   "{% if execute %}test -f {{ ref('z') | shell_quote }}\n{% endif %}" + success,

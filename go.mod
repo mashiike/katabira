@@ -3,11 +3,13 @@ module github.com/mashiike/katabira
 go 1.26.10
 
 require (
+	github.com/alecthomas/kong v1.17.0
 	github.com/anthropics/anthropic-sdk-go v1.81.0
 	github.com/aws/aws-sdk-go-v2 v1.48.0
 	github.com/aws/aws-sdk-go-v2/config v1.33.6
 	github.com/aws/aws-sdk-go-v2/service/bedrockagentcore v1.61.0
 	github.com/aws/aws-sdk-go-v2/service/sts v1.51.1
+	github.com/coreequip/mermaidascii v0.3.1
 	github.com/nikolalohinski/gonja/v2 v2.9.1
 	github.com/openai/openai-go/v3 v3.82.0
 	github.com/santhosh-tekuri/jsonschema v1.2.4

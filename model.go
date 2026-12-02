@@ -13,19 +13,6 @@ import (
 	"google.golang.org/genai"
 )
 
-func agentSelection(cfg projectConfig, meta skillMeta) (string, string, error) {
-	if (meta.Agent.Provider == "") != (meta.Agent.Model == "") {
-		return "", "", fmt.Errorf("agent override must specify provider and model together")
-	}
-	if meta.Agent.Provider != "" {
-		return meta.Agent.Provider, meta.Agent.Model, nil
-	}
-	if cfg.DefaultAgent.Provider == "" || cfg.DefaultAgent.Model == "" {
-		return "", "", fmt.Errorf("default_agent requires provider and model")
-	}
-	return cfg.DefaultAgent.Provider, cfg.DefaultAgent.Model, nil
-}
-
 func newModel(ctx context.Context, provider, modelName string) (model.LLM, error) {
 	if modelName == "" {
 		return nil, fmt.Errorf("agent model is required")

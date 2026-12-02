@@ -109,8 +109,8 @@ func TestInitCreatesProfileWithoutSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, err := parseProjectConfig(configData)
-	if err != nil || cfg.DefaultProfile != "main" {
-		t.Fatalf("default profile = %q, %v", cfg.DefaultProfile, err)
+	if err != nil || cfg.Profile != "main" {
+		t.Fatalf("profile = %q, %v", cfg.Profile, err)
 	}
 	if _, err := os.Stat(filepath.Join(project, ".katabira")); !os.IsNotExist(err) {
 		t.Fatalf(".katabira exists after init: %v", err)
@@ -122,7 +122,7 @@ func TestRunUsesAlternateProfilesFile(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(project, "nodes"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(project, "katabira.yml"), []byte("name: test\ndefault_profile: main\ndefault_agent:\n  provider: gemini\n  model: unused\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(project, "katabira.yml"), []byte("config-version: v0\nname: test\nprofile: main\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(project, "nodes", "only.sh"), []byte("#!/bin/sh\nprintf '{\"status\":\"success\",\"output\":{}}' > \"$KATABIRA_RESULT_FILE\"\n"), 0600); err != nil {

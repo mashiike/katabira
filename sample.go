@@ -63,17 +63,16 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 	if model == "" {
 		return fmt.Errorf("model ID is required")
 	}
-	var cfg projectConfig
-	cfg.Name = name
-	cfg.DefaultProfile = "main"
-	cfg.DefaultAgent.Provider = provider
-	cfg.DefaultAgent.Model = model
-	configData, err := yaml.Marshal(cfg)
-	if err != nil {
-		return err
+	var scalars []any
+	for _, value := range []string{name, provider, model} {
+		data, err := yaml.Marshal(value)
+		if err != nil {
+			return err
+		}
+		scalars = append(scalars, strings.TrimSpace(string(data)))
 	}
 	files := sampleFiles()
-	files["katabira.yml"] = string(configData)
+	files["katabira.yml"] = fmt.Sprintf("config-version: %s\nname: %s\nprofile: main\nnodes:\n  +provider: %s\n  +model: %s\n", append([]any{supportedConfigVersion}, scalars...)...)
 	files["profiles.yml"] = `profiles:
   main:
     providers:
@@ -149,6 +148,7 @@ const sampleSchema = `nodes:
         type: string
         description: 比較条件ごとの差をまとめた Markdown
   - name: prepare-report
+    description: レポート保存先ディレクトリを作成する
     output:
       - name: report_dir
         type: string
@@ -170,10 +170,10 @@ report_dir は shell でディレクトリ作成に使われ、レポートは�
 		{"claude", "Anthropic Claude"},
 		{"gpt", "OpenAI GPT"},
 	} {
-		files[root+item.id+"/SKILL.md"] = skill(item.id, item.subject+"を比較条件に沿って調べる",
+		files[root+item.id+"/SKILL.md"] = skillWithAllowedTools(item.id, item.subject+"を比較条件に沿って調べる", "WebSearch WebFetch",
 			"比較条件のノード実行 ID: {{ ref('criteria') }}\n\n"+
-				"ReadNodeResult で request と criteria を取得し、"+item.subject+" について比較条件ごとの特徴を整理してください。\n"+
-				"このサンプルは事前学習済み知識を使います。確証のない最新情報は断定せず、情報の限界も findings に含めてください。")
+				"ReadNodeResult で request と criteria を取得してください。"+item.subject+" について WebSearch でインターネットを調べ、必要なページを WebFetch で確認してから、比較条件ごとの特徴を整理してください。\n"+
+				"WebSearch または WebFetch がエラーになった場合は事前学習済み知識でまとめ、その旨と情報の限界を findings に含めてください。確認できていない最新情報は断定しないでください。")
 	}
 	files[root+"synthesis/SKILL.md"] = skill("synthesis", "Gemini、Claude、GPT の調査結果を統合する", `次の三つの調査結果を ReadNodeResult で取得してください。
 

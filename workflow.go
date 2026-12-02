@@ -23,17 +23,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const supportedConfigVersion = "v0"
+
 type projectConfig struct {
-	Name           string `yaml:"name"`
-	DefaultProfile string `yaml:"default_profile,omitempty"`
-	DefaultAgent   struct {
-		Provider string `yaml:"provider"`
-		Model    string `yaml:"model"`
-	} `yaml:"default_agent"`
-	Permissions struct {
-		Deny []string `yaml:"deny,omitempty"`
-	} `yaml:"permissions,omitempty"`
-	BashEnvs []string `yaml:"bash-envs,omitempty"`
+	ConfigVersion string         `yaml:"config-version"`
+	Name          string         `yaml:"name"`
+	Profile       string         `yaml:"profile"`
+	Nodes         nodeConfigTree `yaml:"nodes"`
+	Permissions   struct {
+		Deny []string `yaml:"deny"`
+	} `yaml:"permissions"`
 
 	denyRules []permissionRule
 }
@@ -52,14 +51,18 @@ type skillMeta struct {
 }
 
 type node struct {
-	ID         string
-	Path       string
-	Kind       string
-	Source     string
-	Deps       []string
-	Schema     string
-	Meta       skillMeta
-	AllowRules []permissionRule
+	ID           string
+	Description  string
+	Path         string
+	ConfigPath   []string
+	Kind         string
+	Source       string
+	Deps         []string
+	Schema       string
+	SchemaConfig nodeConfig
+	Config       nodeConfig
+	Meta         skillMeta
+	AllowRules   []permissionRule
 }
 
 type nodeResult struct {
@@ -84,7 +87,7 @@ func discover(project string) (map[string]*node, error) {
 				if path == root {
 					return fmt.Errorf("nodes/ itself cannot be a Skill node")
 				}
-				if err := addNode(nodes, &node{ID: d.Name(), Path: skillPath, Kind: "skill"}); err != nil {
+				if err := addNode(nodes, &node{ID: d.Name(), Path: skillPath, ConfigPath: nodeConfigPath(root, path), Kind: "skill"}); err != nil {
 					return err
 				}
 				return filepath.SkipDir
@@ -93,7 +96,7 @@ func discover(project string) (map[string]*node, error) {
 		}
 		if strings.HasSuffix(d.Name(), ".sh") {
 			id := strings.TrimSuffix(d.Name(), ".sh")
-			return addNode(nodes, &node{ID: id, Path: path, Kind: "shell"})
+			return addNode(nodes, &node{ID: id, Path: path, ConfigPath: nodeConfigPath(root, filepath.Join(filepath.Dir(path), id)), Kind: "shell"})
 		}
 		return nil
 	})
@@ -104,6 +107,16 @@ func discover(project string) (map[string]*node, error) {
 		return nil, fmt.Errorf("no nodes found under %s", root)
 	}
 	return nodes, nil
+}
+
+// nodeConfigPath is the path under nodes/ that katabira.yml nodes: keys follow:
+// the Skill directory, or the shell script without .sh.
+func nodeConfigPath(root, path string) []string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return nil
+	}
+	return strings.Split(filepath.ToSlash(rel), "/")
 }
 
 func addNode(nodes map[string]*node, n *node) error {
@@ -135,6 +148,7 @@ func loadNodes(nodes map[string]*node, runDir string) error {
 				return fmt.Errorf("%s: name must match directory and description is required", n.Path)
 			}
 			n.Meta, n.Source = meta, body
+			n.Description = meta.Description
 			tokens, err := splitRuleList(meta.AllowedTools)
 			if err != nil {
 				return fmt.Errorf("%s allowed-tools: %w", n.Path, err)
@@ -239,6 +253,9 @@ func parseProjectConfig(data []byte) (projectConfig, error) {
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return projectConfig{}, err
 	}
+	if cfg.ConfigVersion != supportedConfigVersion {
+		return projectConfig{}, fmt.Errorf("config-version must be %q, got %q", supportedConfigVersion, cfg.ConfigVersion)
+	}
 	rules, err := parseRules(cfg.Permissions.Deny, true)
 	if err != nil {
 		return projectConfig{}, fmt.Errorf("permissions.deny: %w", err)
@@ -272,7 +289,7 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 	if err != nil {
 		return fmt.Errorf("%s: %w", filepath.Base(configPath), err)
 	}
-	profile, err := loadSelectedProfile(project, profilesPath, profileName, cfg.DefaultProfile)
+	profile, err := loadSelectedProfile(project, profilesPath, profileName, cfg.Profile)
 	if err != nil {
 		return err
 	}
@@ -300,6 +317,9 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 		return err
 	}
 	if err := loadNodeSchemas(project, nodes); err != nil {
+		return err
+	}
+	if err := resolveNodeConfigs(nodes, &cfg.Nodes, profile); err != nil {
 		return err
 	}
 	order, _ := topoOrder(nodes)

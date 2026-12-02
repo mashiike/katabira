@@ -22,7 +22,7 @@ func TestBashProcessEnv(t *testing.T) {
 		"FOO_TOKEN=foo",
 		"NODE_ONLY=n",
 	}
-	got := bashProcessEnv([]string{"GH_TOKEN", "UNSET_VAR"}, []string{"NODE_ONLY"}, environ)
+	got := bashProcessEnv([]string{"GH_TOKEN", "UNSET_VAR", "NODE_ONLY"}, environ)
 	want := []string{
 		"GH_TOKEN=gh",
 		"HOME=/home/u",
@@ -33,14 +33,14 @@ func TestBashProcessEnv(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
-	if got := bashProcessEnv(nil, nil, []string{"HOME=/h"}); !slices.Contains(got, "PATH="+fallbackBashPath) {
+	if got := bashProcessEnv(nil, []string{"HOME=/h"}); !slices.Contains(got, "PATH="+fallbackBashPath) {
 		t.Fatalf("missing PATH fallback: %q", got)
 	}
 }
 
 func TestRunBashCommandUsesOnlyGivenEnvironment(t *testing.T) {
 	t.Setenv("FOO_TOKEN", "should-not-leak")
-	env := bashProcessEnv(nil, nil, os.Environ())
+	env := bashProcessEnv(nil, os.Environ())
 	resp, err := runBashCommand(t.Context(), t.TempDir(), "env", env, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)

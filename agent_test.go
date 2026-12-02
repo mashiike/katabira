@@ -110,8 +110,7 @@ func TestRunSkillWriteToolHonorsProtection(t *testing.T) {
 		},
 	)
 	var cfg projectConfig
-	cfg.DefaultAgent.Provider, cfg.DefaultAgent.Model = "gemini", "m"
-	n := &node{ID: "writer", Kind: "skill", Meta: skillMeta{Name: "writer", Description: "d"}, AllowRules: rules}
+	n := &node{ID: "writer", Kind: "skill", Meta: skillMeta{Name: "writer", Description: "d"}, AllowRules: rules, Config: nodeConfig{Provider: "gemini", Model: "m"}}
 	runDir := filepath.Join(project, ".katabira", "runs", "r1")
 	nodeDir := filepath.Join(runDir, "nodes", "writer")
 	if err := os.MkdirAll(nodeDir, 0700); err != nil {
@@ -138,7 +137,7 @@ func TestRunSkillWriteToolHonorsProtection(t *testing.T) {
 
 func TestRunStopsWhenSkillChangesProtectedFiles(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml":           "name: test\ndefault_agent:\n  provider: gemini\n  model: m\n",
+		"katabira.yml":           "config-version: v0\nname: test\nnodes:\n  +provider: gemini\n  +model: m\n",
 		"nodes/a/SKILL.md":       "---\nname: a\ndescription: d\nallowed-tools: Bash\n---\nrun\n",
 		"nodes/b.sh":             "#!/bin/sh\n# {{ ref('a') }}\nprintf '{\"status\":\"success\",\"output\":{}}' > \"$KATABIRA_RESULT_FILE\"\n",
 		"nodes/c/SKILL.md":       "---\nname: c\ndescription: d\n---\nindependent\n",
@@ -204,8 +203,7 @@ func TestRunSkillGivesAndEnforcesOutputSchema(t *testing.T) {
 				return finalJSON(tt.final)(t, req)
 			})
 			var cfg projectConfig
-			cfg.DefaultAgent.Provider, cfg.DefaultAgent.Model = "gemini", "m"
-			n := &node{ID: "summarize", Kind: "skill", Meta: skillMeta{Name: "summarize", Description: "d"}, Schema: schema}
+			n := &node{ID: "summarize", Kind: "skill", Meta: skillMeta{Name: "summarize", Description: "d"}, Schema: schema, Config: nodeConfig{Provider: "gemini", Model: "m"}}
 			runDir := filepath.Join(project, ".katabira", "runs", "r1")
 			nodeDir := filepath.Join(runDir, "nodes", "summarize")
 			if err := os.MkdirAll(nodeDir, 0700); err != nil {
