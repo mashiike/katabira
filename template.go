@@ -1,232 +1,146 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
-	"reflect"
-	"slices"
 	"strings"
 
-	"github.com/expr-lang/expr"
-	"github.com/expr-lang/expr/ast"
-	"github.com/expr-lang/expr/parser"
+	"github.com/nikolalohinski/gonja/v2/builtins"
+	"github.com/nikolalohinski/gonja/v2/config"
+	"github.com/nikolalohinski/gonja/v2/exec"
+	"github.com/nikolalohinski/gonja/v2/loaders"
+	"github.com/nikolalohinski/gonja/v2/parser"
 )
 
-type templateScope int
+const templateIdentifier = "/template"
 
-const (
-	profileTemplate templateScope = iota // env only
-	nodeTemplate                         // env, ref, and shell_quote
-)
+var templateControlStructures = []string{"if", "for", "raw", "set"}
 
-type templatePart struct {
-	text       string
-	expression string
+var templateGlobalFunctions = []string{"range", "dict", "namespace", "cycler", "joiner"}
+
+// nodeTemplateVars are the values a SKILL.md or .sh node template sees.
+// Execute is false while dependencies are collected and true when the node runs.
+type nodeTemplateVars struct {
+	Execute bool
+	RunID   string
+	Ref     func(id string) (string, error)
 }
 
-type parsedTemplate struct {
-	parts []templatePart
-	refs  []string
+// renderNodeTemplate renders a node body with env, ref, execute, and run_id.
+// A failed env or ref call fails the render even when the template swallowed
+// the error, as default and list literals do.
+func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
+	var calls callErrors
+	ref := vars.Ref
+	if ref == nil {
+		ref = func(string) (string, error) { return "", fmt.Errorf("ref is not available") }
+	}
+	return calls.check(renderTemplate(source, map[string]any{
+		"env":     calls.recordEnv(),
+		"ref":     calls.record(ref),
+		"execute": vars.Execute,
+		"run_id":  vars.RunID,
+	}))
 }
 
-type renderResult struct {
-	Text string
-	Refs []string
-}
-
-// parseTemplate inspects every expression without evaluating it. This finds
-// refs even inside conditional expressions that would not run during prepare.
-func parseTemplate(source string, scope templateScope) (parsedTemplate, error) {
-	var parsed parsedTemplate
-	for len(source) > 0 {
-		start := strings.Index(source, "{{")
-		if start < 0 {
-			parsed.parts = append(parsed.parts, templatePart{text: source})
-			break
-		}
-		if start > 0 {
-			parsed.parts = append(parsed.parts, templatePart{text: source[:start]})
-		}
-		end, err := expressionEnd(source[start+2:])
-		if err != nil {
-			return parsedTemplate{}, err
-		}
-		code := strings.TrimSpace(source[start+2 : start+2+end])
-		if code == "" {
-			return parsedTemplate{}, fmt.Errorf("empty template expression")
-		}
-		tree, err := parser.Parse(code)
-		if err != nil {
-			return parsedTemplate{}, fmt.Errorf("template expression %q: %w", code, err)
-		}
-		visitor := &templateVisitor{scope: scope}
-		ast.Walk(&tree.Node, visitor)
-		if visitor.err != nil {
-			return parsedTemplate{}, fmt.Errorf("template expression %q: %w", code, visitor.err)
-		}
-		if _, err := expr.Compile(code, templateOptions(scope, func(string) (string, error) { return "", nil })...); err != nil {
-			return parsedTemplate{}, fmt.Errorf("template expression %q: %w", code, err)
-		}
-		for _, ref := range visitor.refs {
-			if !slices.Contains(parsed.refs, ref) {
-				parsed.refs = append(parsed.refs, ref)
-			}
-		}
-		parsed.parts = append(parsed.parts, templatePart{expression: code})
-		source = source[start+2+end+2:]
-	}
-	return parsed, nil
-}
-
-// expressionEnd ignores closing delimiters inside quoted string literals.
-func expressionEnd(source string) (int, error) {
-	var quote byte
-	escaped := false
-	for i := 0; i+1 < len(source); i++ {
-		c := source[i]
-		if quote != 0 {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '\'' || c == '"' || c == '`' {
-			quote = c
-			continue
-		}
-		if c == '}' && source[i+1] == '}' {
-			return i, nil
-		}
-	}
-	return 0, fmt.Errorf("unterminated template expression")
-}
-
-type templateVisitor struct {
-	scope templateScope
-	refs  []string
-	err   error
-}
-
-func (v *templateVisitor) Visit(node *ast.Node) {
-	if v.err != nil {
-		return
-	}
-	call, ok := (*node).(*ast.CallNode)
-	if !ok {
-		return
-	}
-	callee, ok := call.Callee.(*ast.IdentifierNode)
-	if !ok {
-		v.err = fmt.Errorf("only template functions may be called")
-		return
-	}
-	switch callee.Value {
-	case "env":
-		if len(call.Arguments) < 1 || len(call.Arguments) > 2 {
-			v.err = fmt.Errorf("env requires a name and optional default")
-			return
-		}
-		for _, arg := range call.Arguments {
-			if _, ok := arg.(*ast.StringNode); !ok {
-				v.err = fmt.Errorf("env arguments must be string literals")
-				return
-			}
-		}
-	case "ref":
-		if v.scope != nodeTemplate {
-			v.err = fmt.Errorf("ref is not available in profiles")
-			return
-		}
-		if len(call.Arguments) != 1 {
-			v.err = fmt.Errorf("ref requires one literal node ID")
-			return
-		}
-		id, ok := call.Arguments[0].(*ast.StringNode)
-		if !ok || id.Value == "" {
-			v.err = fmt.Errorf("ref requires one literal node ID")
-			return
-		}
-		v.refs = append(v.refs, id.Value)
-	case "shell_quote":
-		if v.scope != nodeTemplate || len(call.Arguments) != 1 {
-			v.err = fmt.Errorf("shell_quote requires one value in a node template")
-		}
-	default:
-		v.err = fmt.Errorf("unsupported template function %q", callee.Value)
-	}
-}
-
-func templateOptions(scope templateScope, resolve func(string) (string, error)) []expr.Option {
-	options := []expr.Option{
-		expr.DisableAllBuiltins(),
-		expr.Function("env", func(args ...any) (any, error) {
-			name := args[0].(string)
-			if value, ok := os.LookupEnv(name); ok {
-				return value, nil
-			}
-			if len(args) == 2 {
-				return args[1].(string), nil
-			}
-			return nil, fmt.Errorf("environment variable %q is not set", name)
-		}, new(func(string) string), new(func(string, string) string)),
-		expr.AsKind(reflect.String),
-	}
-	if scope == nodeTemplate {
-		options = append(options,
-			expr.Function("ref", func(args ...any) (any, error) {
-				return resolve(args[0].(string))
-			}, new(func(string) string)),
-			expr.Function("shell_quote", func(args ...any) (any, error) {
-				return "'" + strings.ReplaceAll(args[0].(string), "'", "'\\''") + "'", nil
-			}, new(func(string) string)),
-		)
-	}
-	return options
-}
-
-func renderTemplate(parsed parsedTemplate, scope templateScope, resolve func(string) (string, error)) (string, error) {
-	options := templateOptions(scope, resolve)
-	var out strings.Builder
-	for _, part := range parsed.parts {
-		if part.expression == "" {
-			out.WriteString(part.text)
-			continue
-		}
-		program, err := expr.Compile(part.expression, options...)
-		if err != nil {
-			return "", fmt.Errorf("template expression %q: %w", part.expression, err)
-		}
-		value, err := expr.Run(program, nil)
-		if err != nil {
-			return "", fmt.Errorf("template expression %q: %w", part.expression, err)
-		}
-		out.WriteString(value.(string))
-	}
-	return out.String(), nil
-}
-
-// render is used by SKILL.md and .sh nodes.
-func render(source string, resolve func(string) (string, error)) (renderResult, error) {
-	parsed, err := parseTemplate(source, nodeTemplate)
-	if err != nil {
-		return renderResult{}, err
-	}
-	text, err := renderTemplate(parsed, nodeTemplate, resolve)
-	if err != nil {
-		return renderResult{}, err
-	}
-	return renderResult{Text: text, Refs: parsed.refs}, nil
-}
-
-// renderProfileValue is for string fields in a profile. It cannot resolve refs.
+// renderProfileValue renders a string field in a profile. Only env is available.
 func renderProfileValue(value string) (string, error) {
-	parsed, err := parseTemplate(value, profileTemplate)
+	var calls callErrors
+	return calls.check(renderTemplate(value, map[string]any{"env": calls.recordEnv()}))
+}
+
+type callErrors []error
+
+func (c *callErrors) record(fn func(string) (string, error)) func(string) (string, error) {
+	return func(arg string) (string, error) {
+		value, err := fn(arg)
+		if err != nil {
+			*c = append(*c, err)
+		}
+		return value, err
+	}
+}
+
+func (c *callErrors) recordEnv() func(string, ...string) (string, error) {
+	return func(name string, fallback ...string) (string, error) {
+		value, err := templateEnv(name, fallback...)
+		if err != nil {
+			*c = append(*c, err)
+		}
+		return value, err
+	}
+}
+
+func (c *callErrors) check(rendered string, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return renderTemplate(parsed, profileTemplate, nil)
+	if len(*c) > 0 {
+		return "", errors.Join(*c...)
+	}
+	return rendered, nil
+}
+
+func templateEnv(name string, fallback ...string) (string, error) {
+	if value, ok := os.LookupEnv(name); ok {
+		return value, nil
+	}
+	switch len(fallback) {
+	case 0:
+		return "", fmt.Errorf("environment variable %q is not set", name)
+	case 1:
+		return fallback[0], nil
+	default:
+		return "", fmt.Errorf("env takes a name and an optional default")
+	}
+}
+
+func shellQuoteFilter(_ *exec.Evaluator, in *exec.Value, params *exec.VarArgs) *exec.Value {
+	if len(params.Args) > 0 || len(params.KwArgs) > 0 {
+		return exec.AsValue(fmt.Errorf("shell_quote takes no arguments"))
+	}
+	return exec.AsValue("'" + strings.ReplaceAll(in.String(), "'", `'\''`) + "'")
+}
+
+func renderTemplate(source string, data map[string]any) (string, error) {
+	cfg := config.New()
+	cfg.StrictUndefined = true
+	cfg.KeepTrailingNewline = true
+	loader, err := loaders.NewMemoryLoader(map[string]string{templateIdentifier: source})
+	if err != nil {
+		return "", err
+	}
+	controls := map[string]parser.ControlStructureParser{}
+	for _, name := range templateControlStructures {
+		control, ok := builtins.ControlStructures.Get(name)
+		if !ok {
+			return "", fmt.Errorf("template control structure %q is not available", name)
+		}
+		controls[name] = control
+	}
+	globals := map[string]any{}
+	for _, name := range templateGlobalFunctions {
+		fn, ok := builtins.GlobalFunctions.Get(name)
+		if !ok {
+			return "", fmt.Errorf("template global %q is not available", name)
+		}
+		globals[name] = fn
+	}
+	filters := exec.NewFilterSet(map[string]exec.FilterFunction{}).Update(builtins.Filters)
+	if err := filters.Register("shell_quote", shellQuoteFilter); err != nil {
+		return "", err
+	}
+	environment := &exec.Environment{
+		Context:           exec.NewContext(globals),
+		Filters:           filters,
+		Tests:             builtins.Tests,
+		ControlStructures: exec.NewControlStructureSet(controls),
+		Methods:           builtins.Methods,
+	}
+	tpl, err := exec.NewTemplate(templateIdentifier, cfg, loader, environment)
+	if err != nil {
+		return "", err
+	}
+	return tpl.ExecuteToString(exec.NewContext(data))
 }

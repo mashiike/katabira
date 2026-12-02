@@ -27,7 +27,7 @@ func TestInitAndPrepareSample(t *testing.T) {
 	if len(nodes) != 7 {
 		t.Fatalf("got %d nodes, want 7", len(nodes))
 	}
-	if err := loadNodes(nodes); err != nil {
+	if err := loadNodes(nodes, filepath.Join(project, ".katabira", "runs", "test-run")); err != nil {
 		t.Fatal(err)
 	}
 	if err := loadNodeSchemas(project, nodes); err != nil {
@@ -97,7 +97,7 @@ func TestPrepareReportShell(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := loadNodes(nodes); err != nil {
+	if err := loadNodes(nodes, filepath.Join(project, ".katabira", "runs", "test-run")); err != nil {
 		t.Fatal(err)
 	}
 	runDir := filepath.Join(project, ".katabira", "runs", "test-run")
@@ -113,16 +113,16 @@ func TestPrepareReportShell(t *testing.T) {
 	if err := writeJSON(filepath.Join(criteriaDir, "result.json"), result); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := render(nodes["prepare-report"].Source, func(id string) (string, error) {
+	prepared, err := renderNodeTemplate(nodes["prepare-report"].Source, nodeTemplateVars{Execute: true, RunID: "test-run", Ref: func(id string) (string, error) {
 		return filepath.Join(criteriaDir, "result.json"), nil
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(shellDir, "rendered.sh"), []byte(prepared.Text), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(shellDir, "rendered.sh"), []byte(prepared), 0600); err != nil {
 		t.Fatal(err)
 	}
-	got := runShell(context.Background(), project, shellDir, prepared.Text)
+	got := runShell(context.Background(), project, shellDir, prepared)
 	if got.Status != "success" {
 		t.Fatalf("shell result: %+v", got)
 	}
@@ -195,5 +195,53 @@ func TestResumeReusesSuccessfulNodes(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "a: reused") || !strings.Contains(output.String(), "b: success") {
 		t.Fatalf("resume output: %s", output.String())
+	}
+}
+
+func TestRunRendersTemplateTwiceWithExecute(t *testing.T) {
+	const success = `printf '{"status":"success","output":{"run":"%s"}}' {{ run_id | shell_quote }} > "$KATABIRA_RESULT_FILE"` + "\n"
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "name: test\ndefault_agent:\n  provider: gemini\n  model: m\n",
+		"nodes/a.sh":   success,
+		"nodes/b.sh":   "{% if execute %}test -f {{ ref('a') | shell_quote }}\n{% endif %}" + success,
+		"nodes/c.sh":   "{% if execute %}test -f {{ ref('z') | shell_quote }}\n{% endif %}" + success,
+		"nodes/d.sh":   "test -f {{ ref('z') | shell_quote }}\n" + success,
+		"nodes/z.sh":   success,
+	})
+	var out strings.Builder
+	err := runProject(t.Context(), project, strings.NewReader("go"), &out)
+	if err == nil {
+		t.Fatalf("run succeeded, want c to fail; output:\n%s", out.String())
+	}
+	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %v, %v", runs, err)
+	}
+	runID := runs[0].Name()
+	read := func(id string) nodeResult {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(project, ".katabira", "runs", runID, "nodes", id, "result.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result nodeResult
+		if err := json.Unmarshal(data, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	b := read("b")
+	var output struct{ Run string }
+	if err := json.Unmarshal(b.Output, &output); err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "success" || output.Run != runID {
+		t.Errorf("b = %+v; a ran earlier, so the execute-only ref should resolve and run_id should be %s", b, runID)
+	}
+	if got := read("c"); got.Status != "failed" || !strings.Contains(got.Remarks, `ref "z" has no successful result`) {
+		t.Errorf("c = %+v; z had not run yet", got)
+	}
+	if got := read("d"); got.Status != "success" {
+		t.Errorf("d = %+v; a ref found while parsing must run z first", got)
 	}
 }

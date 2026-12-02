@@ -117,7 +117,9 @@ func addNode(nodes map[string]*node, n *node) error {
 	return nil
 }
 
-func loadNodes(nodes map[string]*node) error {
+// loadNodes reads every node and renders its template once with execute set
+// to false. The refs called during that render become the node's Deps.
+func loadNodes(nodes map[string]*node, runDir string) error {
 	for _, n := range nodes {
 		data, err := os.ReadFile(n.Path)
 		if err != nil {
@@ -141,20 +143,23 @@ func loadNodes(nodes map[string]*node) error {
 				return fmt.Errorf("%s allowed-tools: %w", n.Path, err)
 			}
 		}
-		prepared, err := parseTemplate(n.Source, nodeTemplate)
+		_, err = renderNodeTemplate(n.Source, nodeTemplateVars{
+			RunID: runIDFromDir(runDir),
+			Ref: func(id string) (string, error) {
+				if nodes[id] == nil {
+					return "", fmt.Errorf("unknown ref %q", id)
+				}
+				if id == n.ID {
+					return "", fmt.Errorf("node %s references itself", id)
+				}
+				if !slices.Contains(n.Deps, id) {
+					n.Deps = append(n.Deps, id)
+				}
+				return refValue(runDir, n, id), nil
+			},
+		})
 		if err != nil {
 			return fmt.Errorf("prepare %s: %w", n.ID, err)
-		}
-		for _, id := range prepared.refs {
-			if nodes[id] == nil {
-				return fmt.Errorf("prepare %s: unknown ref %q", n.ID, id)
-			}
-			if id == n.ID {
-				return fmt.Errorf("node %s references itself", id)
-			}
-			if !slices.Contains(n.Deps, id) {
-				n.Deps = append(n.Deps, id)
-			}
 		}
 		slices.Sort(n.Deps)
 	}
@@ -276,11 +281,22 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 		ctx = withSelectedProfile(ctx, profile)
 		selectedProfilePath = profile.Path
 	}
+	runID := resumeID
+	if runID == "" {
+		var nonce [4]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return err
+		}
+		runID = time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(nonce[:])
+	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
+		return fmt.Errorf("invalid run ID %q", runID)
+	}
+	runDir := filepath.Join(project, ".katabira", "runs", runID)
 	nodes, err := discover(project)
 	if err != nil {
 		return err
 	}
-	if err := loadNodes(nodes); err != nil {
+	if err := loadNodes(nodes, runDir); err != nil {
 		return err
 	}
 	if err := loadNodeSchemas(project, nodes); err != nil {
@@ -288,7 +304,6 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 	}
 	order, _ := topoOrder(nodes)
 	var request []byte
-	var runDir string
 	if resumeID == "" {
 		request, err = io.ReadAll(input)
 		if err != nil {
@@ -297,12 +312,6 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 		if len(bytes.TrimSpace(request)) == 0 {
 			return fmt.Errorf("stdin is empty")
 		}
-		var nonce [4]byte
-		if _, err := rand.Read(nonce[:]); err != nil {
-			return err
-		}
-		runID := time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(nonce[:])
-		runDir = filepath.Join(project, ".katabira", "runs", runID)
 		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
 			return err
 		}
@@ -310,10 +319,6 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 			return err
 		}
 	} else {
-		if resumeID == "." || resumeID == ".." || filepath.Base(resumeID) != resumeID {
-			return fmt.Errorf("invalid run ID %q", resumeID)
-		}
-		runDir = filepath.Join(project, ".katabira", "runs", resumeID)
 		request, err = os.ReadFile(filepath.Join(runDir, "input.txt"))
 		if err != nil {
 			return err
@@ -344,7 +349,6 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 			}
 		}
 	}
-	runID := runIDFromDir(runDir)
 	slog.Info("run started", "run_id", runID, "run_dir", runDir, "resume", resumeID != "", "nodes", order)
 	for _, id := range order {
 		if state[id] == "success" {
@@ -441,18 +445,15 @@ func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Durat
 }
 
 func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, nodes map[string]*node, results map[string]nodeResult, cfg projectConfig, input string) nodeResult {
-	known := map[string]bool{}
-	for _, dep := range n.Deps {
-		known[dep] = true
-	}
-	rendered, err := render(n.Source, func(id string) (string, error) {
-		if !known[id] {
-			return "", fmt.Errorf("ref %q was not found during prepare", id)
-		}
-		if n.Kind == "shell" {
-			return filepath.Join(runDir, "nodes", id, "result.json"), nil
-		}
-		return runIDFromDir(runDir) + "/" + id, nil
+	rendered, err := renderNodeTemplate(n.Source, nodeTemplateVars{
+		Execute: true,
+		RunID:   runIDFromDir(runDir),
+		Ref: func(id string) (string, error) {
+			if results[id].Status != "success" {
+				return "", fmt.Errorf("ref %q has no successful result in this run", id)
+			}
+			return refValue(runDir, n, id), nil
+		},
 	})
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: "render: " + err.Error()}
@@ -461,16 +462,25 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 	if n.Kind == "shell" {
 		ext = ".sh"
 	}
-	if err := os.WriteFile(filepath.Join(nodeDir, "rendered"+ext), []byte(rendered.Text), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(nodeDir, "rendered"+ext), []byte(rendered), 0600); err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
 	if n.Kind == "shell" {
-		return runShell(ctx, project, nodeDir, rendered.Text)
+		return runShell(ctx, project, nodeDir, rendered)
 	}
-	return runSkill(ctx, project, runDir, nodeDir, n, rendered.Text, cfg, input)
+	return runSkill(ctx, project, runDir, nodeDir, n, rendered, cfg, input)
 }
 
 func runIDFromDir(dir string) string { return filepath.Base(dir) }
+
+// refValue is what ref(id) renders to: the upstream result.json path for a
+// shell node and "<run_id>/<id>" for a Skill node, which reads it with ReadNodeResult.
+func refValue(runDir string, caller *node, id string) string {
+	if caller.Kind == "shell" {
+		return filepath.Join(runDir, "nodes", id, "result.json")
+	}
+	return runIDFromDir(runDir) + "/" + id
+}
 
 // enforcedSchema returns the output schema checked against a node's result.
 // Shell node schemas are metadata and are not enforced.
