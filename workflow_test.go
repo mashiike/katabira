@@ -110,9 +110,9 @@ func TestPrepareReportShell(t *testing.T) {
 	}
 	reportDir := "reports/example with spaces"
 	result := nodeResult{
-		Status:           "success",
-		RawOutput:        json.RawMessage(`{"report_dir":"` + reportDir + `"}`),
-		StructuredOutput: json.RawMessage(`{"report_dir":"` + reportDir + `"}`),
+		Status: "success",
+		Raw:    `{"report_dir":"` + reportDir + `"}`,
+		Output: json.RawMessage(`{"report_dir":"` + reportDir + `"}`),
 	}
 	if err := writeJSON(filepath.Join(criteriaDir, "result.json"), result); err != nil {
 		t.Fatal(err)
@@ -133,7 +133,7 @@ func TestPrepareReportShell(t *testing.T) {
 	if got.Status != "success" {
 		t.Fatalf("shell result: %+v", got)
 	}
-	if len(got.StructuredOutput) == 0 || len(got.RawOutput) == 0 {
+	if len(got.Output) == 0 || got.Raw == "" {
 		t.Fatalf("shell outputs = %+v", got)
 	}
 	if _, err := os.Stat(filepath.Join(project, reportDir)); err != nil {
@@ -195,10 +195,10 @@ func TestShellOutputSchemaFailureKeepsRawOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var raw struct{ Count string }
-	if err := json.Unmarshal(result.RawOutput, &raw); err != nil {
+	if err := json.Unmarshal([]byte(result.Raw), &raw); err != nil {
 		t.Fatal(err)
 	}
-	if result.Status != "failed" || raw.Count != "bad" || len(result.StructuredOutput) != 0 {
+	if result.Status != "failed" || raw.Count != "bad" || len(result.Output) != 0 {
 		t.Fatalf("result = %+v", result)
 	}
 }
@@ -273,11 +273,12 @@ func TestRunRendersTemplateTwiceWithExecute(t *testing.T) {
 	}
 	b := read("b")
 	var output struct{ Run string }
-	if err := json.Unmarshal(b.RawOutput, &output); err != nil {
+	if err := json.Unmarshal([]byte(b.Raw), &output); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.StructuredOutput) != 0 {
-		t.Errorf("b unexpectedly has structured output: %s", b.StructuredOutput)
+	var textOutput string
+	if err := json.Unmarshal(b.Output, &textOutput); err != nil || textOutput != b.Raw {
+		t.Errorf("b output = %s, raw = %q, err = %v", b.Output, b.Raw, err)
 	}
 	if b.Status != "success" || output.Run != runID {
 		t.Errorf("b = %+v; a ran earlier, so the execute-only ref should resolve and run_id should be %s", b, runID)

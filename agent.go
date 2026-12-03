@@ -165,7 +165,7 @@ func runAgent(ctx context.Context, r *runner.Runner, sessionID, input string, tr
 	}
 	result, err := parseNodeResponse([]byte(finalText), schema)
 	if err != nil {
-		return nodeResult{Status: "failed", RawOutput: result.RawOutput, Remarks: err.Error()}
+		return nodeResult{Status: "failed", Raw: result.Raw, Remarks: err.Error()}
 	}
 	return result
 }

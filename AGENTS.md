@@ -9,7 +9,7 @@ katabira is a Go CLI that runs a workflow as a DAG of nodes:
 - Skill nodes: `nodes/**/SKILL.md`, run as LLM agents with Google ADK.
 - Shell nodes: `nodes/**/*.sh`, run with `/bin/sh`.
 
-Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory. A result stores `raw_output`; it stores `structured_output` only when the node declares `output`.
+Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory. A result stores text in `raw`. On success, `output` is a validated object when the node declares an output schema and a string otherwise.
 
 `katabira init` writes a sample project. Its contents come from `sample.go`. `examples/` is a local playground and is not tracked.
 

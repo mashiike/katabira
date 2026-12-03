@@ -66,15 +66,14 @@ type node struct {
 }
 
 type nodeResult struct {
-	Status           string          `json:"status"`
-	RawOutput        json.RawMessage `json:"raw_output,omitempty"`
-	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
-	Remarks          string          `json:"remarks,omitempty"`
+	Status  string          `json:"status"`
+	Raw     string          `json:"raw"`
+	Output  json.RawMessage `json:"output,omitempty"`
+	Remarks string          `json:"remarks,omitempty"`
 }
 
 // nodeResponse is the fixed control response emitted by a Skill or shell node.
-// The output value is always saved raw and is also saved as structured output
-// only when the node declares an output schema.
+// Its output value is converted to text before it is stored in nodeResult.Raw.
 type nodeResponse struct {
 	Status  string          `json:"status"`
 	Output  json.RawMessage `json:"output,omitempty"`
@@ -86,12 +85,28 @@ func parseNodeResponse(data []byte, schema string) (nodeResult, error) {
 	if err := json.Unmarshal(data, &response); err != nil {
 		return nodeResult{}, err
 	}
-	result := nodeResult{Status: response.Status, RawOutput: response.Output, Remarks: response.Remarks}
-	if schema != "" && response.Status == "success" {
-		result.StructuredOutput = bytes.Clone(response.Output)
+	result := nodeResult{Status: response.Status, Remarks: response.Remarks}
+	if len(response.Output) != 0 {
+		result.Raw = string(response.Output)
+		if response.Output[0] == '"' {
+			if err := json.Unmarshal(response.Output, &result.Raw); err != nil {
+				return result, err
+			}
+		}
+	}
+	if response.Status == "success" && len(response.Output) != 0 {
+		if schema != "" {
+			result.Output = json.RawMessage(result.Raw)
+		} else {
+			encoded, err := json.Marshal(result.Raw)
+			if err != nil {
+				return result, err
+			}
+			result.Output = encoded
+		}
 	}
 	if err := validateNodeResult(result, schema); err != nil {
-		result.StructuredOutput = nil
+		result.Output = nil
 		return result, err
 	}
 	return result, nil
@@ -553,7 +568,7 @@ func runShell(ctx context.Context, project, nodeDir, script, schema string) node
 	}
 	result, err := parseNodeResponse(data, schema)
 	if err != nil {
-		return nodeResult{Status: "failed", RawOutput: result.RawOutput, Remarks: "invalid shell result: " + err.Error()}
+		return nodeResult{Status: "failed", Raw: result.Raw, Remarks: "invalid shell result: " + err.Error()}
 	}
 	return result
 }
@@ -561,21 +576,21 @@ func runShell(ctx context.Context, project, nodeDir, script, schema string) node
 func validateNodeResult(result nodeResult, schema string) error {
 	switch result.Status {
 	case "success":
-		if len(result.RawOutput) == 0 {
+		if len(result.Output) == 0 {
 			return fmt.Errorf("success result has no output")
 		}
-		if schema != "" && len(result.StructuredOutput) == 0 {
-			return fmt.Errorf("success result has no structured output")
-		}
-		if err := validateOutput(schema, result.StructuredOutput); err != nil {
+		if err := validateOutput(schema, result.Output); err != nil {
 			return fmt.Errorf("output schema: %w", err)
+		}
+		if schema == "" {
+			var text string
+			if err := json.Unmarshal(result.Output, &text); err != nil || text != result.Raw {
+				return fmt.Errorf("output without a schema must be the raw text")
+			}
 		}
 	case "failed", "skip_downstream":
 	default:
 		return fmt.Errorf("invalid result status %q", result.Status)
-	}
-	if schema == "" && len(result.StructuredOutput) != 0 {
-		return fmt.Errorf("structured output requires an output schema")
 	}
 	return nil
 }

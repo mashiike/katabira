@@ -120,7 +120,8 @@ func TestRunSkillWriteToolHonorsProtection(t *testing.T) {
 	if got.Status != "success" {
 		t.Fatalf("result = %+v", got)
 	}
-	if string(got.RawOutput) != `{"report_path":"reports/2026/report.md"}` || len(got.StructuredOutput) != 0 {
+	var textOutput string
+	if err := json.Unmarshal(got.Output, &textOutput); err != nil || textOutput != got.Raw || got.Raw != `{"report_path":"reports/2026/report.md"}` {
 		t.Fatalf("outputs = %+v", got)
 	}
 	if data, err := os.ReadFile(filepath.Join(project, "reports", "2026", "report.md")); err != nil || string(data) != "# report\n" {
@@ -216,10 +217,10 @@ func TestRunSkillGivesAndEnforcesOutputSchema(t *testing.T) {
 			if got.Status != tt.status {
 				t.Fatalf("result = %+v, want status %s", got, tt.status)
 			}
-			if got.Status == "success" && (string(got.RawOutput) != `{"summary":"ok"}` || string(got.StructuredOutput) != `{"summary":"ok"}`) {
+			if got.Status == "success" && (got.Raw != `{"summary":"ok"}` || string(got.Output) != `{"summary":"ok"}`) {
 				t.Fatalf("outputs = %+v", got)
 			}
-			if got.Status == "failed" && (string(got.RawOutput) != `{"summary":1}` || len(got.StructuredOutput) != 0) {
+			if got.Status == "failed" && (got.Raw != `{"summary":1}` || len(got.Output) != 0) {
 				t.Fatalf("failed output = %+v", got)
 			}
 		})
@@ -236,7 +237,8 @@ func TestRunSkillWithoutOutputSchemaKeepsText(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := runSkill(t.Context(), project, runDir, nodeDir, n, "summarize", projectConfig{}, "go")
-	if got.Status != "success" || string(got.RawOutput) != `"調査結果の要約"` || len(got.StructuredOutput) != 0 {
+	var textOutput string
+	if err := json.Unmarshal(got.Output, &textOutput); err != nil || got.Status != "success" || got.Raw != "調査結果の要約" || textOutput != got.Raw {
 		t.Fatalf("result = %+v", got)
 	}
 }
