@@ -26,10 +26,11 @@ import (
 const supportedConfigVersion = "v0"
 
 type projectConfig struct {
-	ConfigVersion string         `yaml:"config-version"`
-	Name          string         `yaml:"name"`
-	Profile       string         `yaml:"profile"`
-	Nodes         nodeConfigTree `yaml:"nodes"`
+	ConfigVersion string           `yaml:"config-version"`
+	Name          string           `yaml:"name"`
+	Profile       string           `yaml:"profile"`
+	Nodes         nodeConfigTree   `yaml:"nodes"`
+	Endpoints     []endpointConfig `yaml:"endpoints"`
 	Permissions   struct {
 		Deny []string `yaml:"deny"`
 	} `yaml:"permissions"`
@@ -47,6 +48,7 @@ type skillMeta struct {
 	} `yaml:"agent"`
 	Metadata struct {
 		BashEnvs []string `yaml:"bash-envs"`
+		Tags     string   `yaml:"tags"`
 	} `yaml:"metadata"`
 }
 
@@ -174,6 +176,13 @@ func addNode(nodes map[string]*node, n *node) error {
 // loadNodes reads every node and renders its template once with execute set
 // to false. The refs called during that render become the node's Deps.
 func loadNodes(nodes map[string]*node, runDir string) error {
+	if err := loadNodeSources(nodes); err != nil {
+		return err
+	}
+	return prepareNodes(nodes, runDir)
+}
+
+func loadNodeSources(nodes map[string]*node) error {
 	for _, n := range nodes {
 		data, err := os.ReadFile(n.Path)
 		if err != nil {
@@ -198,8 +207,25 @@ func loadNodes(nodes map[string]*node, runDir string) error {
 				return fmt.Errorf("%s allowed-tools: %w", n.Path, err)
 			}
 		}
-		_, err = renderNodeTemplate(n.Source, nodeTemplateVars{
+	}
+	return nil
+}
+
+func prepareNodes(nodes map[string]*node, runDir string) error {
+	return prepareNodesForSelection(nodes, nodes, runDir)
+}
+
+func prepareNodesForSelection(nodes, known map[string]*node, runDir string) error {
+	for _, n := range nodes {
+		n.Deps = nil
+		_, err := renderNodeTemplate(n.Source, nodeTemplateVars{
 			RunID: runIDFromDir(runDir),
+			Selected: func(id string) (bool, error) {
+				if known[id] == nil {
+					return false, fmt.Errorf("unknown selected node %q", id)
+				}
+				return nodes[id] != nil, nil
+			},
 			Ref: func(id string) (string, error) {
 				if nodes[id] == nil {
 					return "", fmt.Errorf("unknown ref %q", id)
@@ -314,63 +340,120 @@ func runProjectWithResume(ctx context.Context, project string, input io.Reader, 
 }
 
 func runProjectWithOptions(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName string) error {
-	project, err := filepath.Abs(project)
+	return runProjectWithTag(ctx, project, input, stdout, resumeID, profilesPath, profileName, "")
+}
+
+type preparedProject struct {
+	project string
+	cfg     projectConfig
+	profile *selectedProfile
+	nodes   map[string]*node
+	known   map[string]*node
+	order   []string
+	tag     string
+}
+
+func newRunID() (string, error) {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(nonce[:]), nil
+}
+
+func runProjectWithTag(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName, tag string) error {
+	runID := resumeID
+	if runID == "" {
+		var err error
+		runID, err = newRunID()
+		if err != nil {
+			return err
+		}
+	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
+		return fmt.Errorf("invalid run ID %q", runID)
+	}
+	plan, err := prepareProject(project, profilesPath, profileName, tag, runID)
 	if err != nil {
 		return err
+	}
+	return runPreparedProject(ctx, plan, input, stdout, resumeID, runID)
+}
+
+func prepareProject(project, profilesPath, profileName, tag, runID string) (*preparedProject, error) {
+	project, err := filepath.Abs(project)
+	if err != nil {
+		return nil, err
 	}
 	configPath, err := resolveYAMLPath(project, "katabira")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	configData, err := os.ReadFile(configPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cfg, err := parseProjectConfig(configData)
 	if err != nil {
-		return fmt.Errorf("%s: %w", filepath.Base(configPath), err)
+		return nil, fmt.Errorf("%s: %w", filepath.Base(configPath), err)
 	}
 	profile, err := loadSelectedProfile(project, profilesPath, profileName, cfg.Profile)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	runDir := runDirectory(project, runID)
+	nodes, err := discover(project)
+	if err != nil {
+		return nil, err
+	}
+	if err := loadNodeSources(nodes); err != nil {
+		return nil, err
+	}
+	if err := loadNodeSchemas(project, nodes); err != nil {
+		return nil, err
+	}
+	if err := resolveNodeConfigsFor(nodes, &cfg.Nodes, profile, func(n *node) bool {
+		return tag == "" || slices.Contains(n.Config.Tags, tag)
+	}); err != nil {
+		return nil, err
+	}
+	known := maps.Clone(nodes)
+	if tag != "" {
+		for id, n := range nodes {
+			if !slices.Contains(n.Config.Tags, tag) {
+				delete(nodes, id)
+			}
+		}
+		if len(nodes) == 0 {
+			return nil, fmt.Errorf("tag %q matches no nodes", tag)
+		}
+	}
+	if err := prepareNodesForSelection(nodes, known, runDir); err != nil {
+		return nil, err
+	}
+	order, _ := topoOrder(nodes)
+	return &preparedProject{project: project, cfg: cfg, profile: profile, nodes: nodes, known: known, order: order, tag: tag}, nil
+}
+
+func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string) error {
+	return executePreparedProject(ctx, plan, input, stdout, resumeID, runID, false)
+}
+
+func executePreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string, allowEmpty bool) error {
+	project, cfg, profile, nodes, order := plan.project, plan.cfg, plan.profile, plan.nodes, plan.order
 	selectedProfilePath := ""
 	if profile != nil {
 		ctx = withSelectedProfile(ctx, profile)
 		selectedProfilePath = profile.Path
 	}
-	runID := resumeID
-	if runID == "" {
-		var nonce [4]byte
-		if _, err := rand.Read(nonce[:]); err != nil {
-			return err
-		}
-		runID = time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(nonce[:])
-	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
-		return fmt.Errorf("invalid run ID %q", runID)
-	}
-	runDir := filepath.Join(project, ".katabira", "runs", runID)
-	nodes, err := discover(project)
-	if err != nil {
-		return err
-	}
-	if err := loadNodes(nodes, runDir); err != nil {
-		return err
-	}
-	if err := loadNodeSchemas(project, nodes); err != nil {
-		return err
-	}
-	if err := resolveNodeConfigs(nodes, &cfg.Nodes, profile); err != nil {
-		return err
-	}
-	order, _ := topoOrder(nodes)
+	runDir := runDirectory(project, runID)
 	var request []byte
+	var err error
 	if resumeID == "" {
 		request, err = io.ReadAll(input)
 		if err != nil {
 			return err
 		}
-		if len(bytes.TrimSpace(request)) == 0 {
+		if !allowEmpty && len(bytes.TrimSpace(request)) == 0 {
 			return fmt.Errorf("stdin is empty")
 		}
 		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
@@ -379,7 +462,30 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), request, 0600); err != nil {
 			return err
 		}
+		if err := writeJSON(filepath.Join(runDir, "selection.json"), struct {
+			Tag   string   `json:"tag"`
+			Nodes []string `json:"nodes"`
+		}{plan.tag, order}); err != nil {
+			return err
+		}
 	} else {
+		var selection struct {
+			Tag   string   `json:"tag"`
+			Nodes []string `json:"nodes"`
+		}
+		data, err := os.ReadFile(filepath.Join(runDir, "selection.json"))
+		if err == nil {
+			if err := json.Unmarshal(data, &selection); err != nil {
+				return err
+			}
+			if selection.Tag != plan.tag || !slices.Equal(selection.Nodes, order) {
+				return fmt.Errorf("resume selection differs from saved run")
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		} else if plan.tag != "" {
+			return fmt.Errorf("resume selection is missing")
+		}
 		request, err = os.ReadFile(filepath.Join(runDir, "input.txt"))
 		if err != nil {
 			return err
@@ -446,7 +552,7 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 			if err != nil {
 				return err
 			}
-			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, results, cfg, string(request))
+			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, string(request), plan.tag != "" || allowEmpty)
 			after, err := protectedDigest(project, runDir, written, selectedProfilePath)
 			if err != nil {
 				return err
@@ -455,7 +561,7 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 				result = nodeResult{Status: "failed", Remarks: "node changed protected files: " + strings.Join(changedProtected, ", ")}
 			}
 		} else if !blocked {
-			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, results, cfg, string(request))
+			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, string(request), plan.tag != "" || allowEmpty)
 		}
 		results[id] = result
 		state[id] = result.Status
@@ -505,11 +611,20 @@ func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Durat
 	}
 }
 
-func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, nodes map[string]*node, results map[string]nodeResult, cfg projectConfig, input string) nodeResult {
+func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, nodes, known map[string]*node, results map[string]nodeResult, cfg projectConfig, input string, strictRefs bool) nodeResult {
 	rendered, err := renderNodeTemplate(n.Source, nodeTemplateVars{
 		Execute: true,
 		RunID:   runIDFromDir(runDir),
+		Selected: func(id string) (bool, error) {
+			if known[id] == nil {
+				return false, fmt.Errorf("unknown selected node %q", id)
+			}
+			return nodes[id] != nil, nil
+		},
 		Ref: func(id string) (string, error) {
+			if strictRefs && !slices.Contains(n.Deps, id) {
+				return "", fmt.Errorf("ref %q was not declared during preparation", id)
+			}
 			if results[id].Status != "success" {
 				return "", fmt.Errorf("ref %q has no successful result in this run", id)
 			}

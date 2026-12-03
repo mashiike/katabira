@@ -45,6 +45,16 @@ func TestCLIParsing(t *testing.T) {
 				t.Fatalf("run options = %+v", c.Run)
 			}
 		}},
+		{"run tag", []string{"run", "--tag", "gemini-claude"}, func(t *testing.T, c cli) {
+			if c.Run.Tag != "gemini-claude" {
+				t.Fatalf("tag = %q", c.Run.Tag)
+			}
+		}},
+		{"serve options", []string{"serve", "--project", "example", "--listen", "127.0.0.1:9090"}, func(t *testing.T, c cli) {
+			if c.Serve.Project != "example" || c.Serve.Listen != "127.0.0.1:9090" {
+				t.Fatalf("serve options = %+v", c.Serve)
+			}
+		}},
 		{"legacy run options", []string{"run", "-project=example", "-profile", "staging"}, func(t *testing.T, c cli) {
 			if c.Run.Project != "example" || c.Run.Profile != "staging" {
 				t.Fatalf("run options = %+v", c.Run)

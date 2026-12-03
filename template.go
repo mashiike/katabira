@@ -22,9 +22,10 @@ var templateGlobalFunctions = []string{"range", "dict", "namespace", "cycler", "
 // nodeTemplateVars are the values a SKILL.md or .sh node template sees.
 // Execute is false while dependencies are collected and true when the node runs.
 type nodeTemplateVars struct {
-	Execute bool
-	RunID   string
-	Ref     func(id string) (string, error)
+	Execute  bool
+	RunID    string
+	Ref      func(id string) (string, error)
+	Selected func(id string) (bool, error)
 }
 
 // renderNodeTemplate renders a node body with env, ref, execute, and run_id.
@@ -36,11 +37,16 @@ func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 	if ref == nil {
 		ref = func(string) (string, error) { return "", fmt.Errorf("ref is not available") }
 	}
+	selected := vars.Selected
+	if selected == nil {
+		selected = func(string) (bool, error) { return false, nil }
+	}
 	return calls.check(renderTemplate(source, map[string]any{
-		"env":     calls.recordEnv(),
-		"ref":     calls.record(ref),
-		"execute": vars.Execute,
-		"run_id":  vars.RunID,
+		"env":      calls.recordEnv(),
+		"ref":      calls.record(ref),
+		"selected": calls.recordSelected(selected),
+		"execute":  vars.Execute,
+		"run_id":   vars.RunID,
 	}))
 }
 
@@ -69,6 +75,16 @@ func (c *callErrors) recordEnv() func(string, ...string) (string, error) {
 			*c = append(*c, err)
 		}
 		return value, err
+	}
+}
+
+func (c *callErrors) recordSelected(fn func(string) (bool, error)) func(string) (bool, error) {
+	return func(id string) (bool, error) {
+		selected, err := fn(id)
+		if err != nil {
+			*c = append(*c, err)
+		}
+		return selected, err
 	}
 }
 

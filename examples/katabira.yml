@@ -1,0 +1,16 @@
+config-version: v0
+name: examples
+profile: main
+nodes:
+  +provider: bedrock
+  +model: global.anthropic.claude-sonnet-5-5
+endpoints:
+  - path: /compare/gemini-claude
+    methods: [POST]
+    tag: gemini-claude
+  - path: /compare/gemini-gpt
+    methods: [POST]
+    tag: gemini-gpt
+  - path: /compare/claude-gpt
+    methods: [POST]
+    tag: claude-gpt

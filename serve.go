@@ -1,0 +1,247 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/fujiwara/ridge"
+	"github.com/mashiike/lambroutines"
+)
+
+type endpointConfig struct {
+	Path    string         `yaml:"path"`
+	Methods []string       `yaml:"methods"`
+	Tag     string         `yaml:"tag"`
+	Input   *[]outputField `yaml:"input"`
+}
+
+type preparedEndpoint struct {
+	config      endpointConfig
+	plan        *preparedProject
+	inputSchema string
+}
+
+func runDirectory(project, id string) string {
+	root := os.Getenv("KATABIRA_RUNS_DIR")
+	if root == "" {
+		if lambroutines.OnLambdaRuntime() {
+			root = filepath.Join(os.TempDir(), ".katabira", "runs")
+		} else {
+			root = filepath.Join(project, ".katabira", "runs")
+		}
+	} else if !filepath.IsAbs(root) {
+		root = filepath.Join(project, root)
+	}
+	return filepath.Join(root, id)
+}
+
+func prepareEndpoints(project, profilesPath, profileName string) ([]preparedEndpoint, error) {
+	project, err := filepath.Abs(project)
+	if err != nil {
+		return nil, err
+	}
+	configPath, err := resolveYAMLPath(project, "katabira")
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := parseProjectConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.Endpoints) == 0 {
+		return nil, fmt.Errorf("katabira.yml has no endpoints")
+	}
+	seen := map[string]bool{}
+	var endpoints []preparedEndpoint
+	for _, ep := range cfg.Endpoints {
+		if ep.Path == "" || !strings.HasPrefix(ep.Path, "/") || strings.ContainsAny(ep.Path, "?#") {
+			return nil, fmt.Errorf("invalid endpoint path %q", ep.Path)
+		}
+		if seen[ep.Path] {
+			return nil, fmt.Errorf("duplicate endpoint path %q", ep.Path)
+		}
+		seen[ep.Path] = true
+		if len(ep.Methods) == 0 {
+			ep.Methods = []string{http.MethodPost}
+		}
+		methodSeen := map[string]bool{}
+		for _, method := range ep.Methods {
+			if !slices.Contains([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}, method) {
+				return nil, fmt.Errorf("endpoint %s: unsupported method %q", ep.Path, method)
+			}
+			if methodSeen[method] {
+				return nil, fmt.Errorf("endpoint %s: duplicate method %q", ep.Path, method)
+			}
+			methodSeen[method] = true
+		}
+		var schema string
+		if ep.Input != nil {
+			schema, err = fieldJSONSchema(*ep.Input, "input")
+			if err != nil {
+				return nil, fmt.Errorf("endpoint %s input: %w", ep.Path, err)
+			}
+		}
+		plan, err := prepareProject(project, profilesPath, profileName, ep.Tag, "startup")
+		if err != nil {
+			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
+		}
+		if err := validateExecutableRefs(plan); err != nil {
+			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
+		}
+		endpoints = append(endpoints, preparedEndpoint{ep, plan, schema})
+	}
+	return endpoints, nil
+}
+
+func validateExecutableRefs(plan *preparedProject) error {
+	runDir := runDirectory(plan.project, "startup")
+	for _, id := range plan.order {
+		n := plan.nodes[id]
+		_, err := renderNodeTemplate(n.Source, nodeTemplateVars{
+			Execute: true,
+			RunID:   "startup",
+			Selected: func(candidate string) (bool, error) {
+				if plan.known[candidate] == nil {
+					return false, fmt.Errorf("unknown selected node %q", candidate)
+				}
+				return plan.nodes[candidate] != nil, nil
+			},
+			Ref: func(dep string) (string, error) {
+				if !slices.Contains(n.Deps, dep) {
+					return "", fmt.Errorf("ref %q was not declared during preparation", dep)
+				}
+				return refValue(runDir, n, dep), nil
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("node %s execute template: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func serveProject(ctx context.Context, project, profilesPath, profileName, address string) error {
+	endpoints, err := prepareEndpoints(project, profilesPath, profileName)
+	if err != nil {
+		return err
+	}
+	var extension *lambroutines.Extension
+	if lambroutines.OnLambdaRuntime() {
+		extension, err = lambroutines.Start(lambroutines.WithContext(ctx))
+		if err != nil {
+			return fmt.Errorf("Lambda extension: %w", err)
+		}
+	}
+	var work sync.WaitGroup
+	handler := newWebhookHandler(ctx, endpoints, extension, &work)
+	ridge.RunWithContext(ctx, address, "/", handler)
+	work.Wait()
+	return nil
+}
+
+func newWebhookHandler(serverCtx context.Context, endpoints []preparedEndpoint, extension *lambroutines.Extension, work *sync.WaitGroup) http.Handler {
+	byPath := map[string]preparedEndpoint{}
+	for _, ep := range endpoints {
+		byPath[ep.config.Path] = ep
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var scope *lambroutines.Scope
+		if extension != nil {
+			scope, _ = extension.StartScope(r.Context())
+			defer scope.End()
+		}
+		ep, ok := byPath[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		allow := strings.Join(append(slices.Clone(ep.config.Methods), http.MethodOptions), ", ")
+		w.Header().Set("Allow", allow)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !slices.Contains(ep.config.Methods, r.Method) {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+			}
+			return
+		}
+		if len(body) == 0 && r.Method == http.MethodGet && ep.inputSchema == "" {
+			body = []byte(r.URL.RawQuery)
+		}
+		if ep.inputSchema != "" {
+			if err := validateOutput(ep.inputSchema, body); err != nil {
+				http.Error(w, "input: "+err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+		}
+		id, err := newRunID()
+		if err != nil {
+			http.Error(w, "cannot create run", http.StatusInternalServerError)
+			return
+		}
+		runDir := runDirectory(ep.plan.project, id)
+		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
+			http.Error(w, "cannot create run", http.StatusInternalServerError)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
+			http.Error(w, "cannot save input", http.StatusInternalServerError)
+			return
+		}
+		if err := writeJSON(filepath.Join(runDir, "run.json"), map[string]any{"status": "accepted", "tag": ep.config.Tag}); err != nil {
+			http.Error(w, "cannot save run", http.StatusInternalServerError)
+			return
+		}
+		run := func(runCtx context.Context) error {
+			var output bytes.Buffer
+			err := executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), &output, "", id, true)
+			status := "success"
+			if err != nil {
+				status = "failed"
+				slog.Error("webhook run failed", "run_id", id, "error", err)
+			}
+			record := map[string]any{"status": status, "tag": ep.config.Tag}
+			if err != nil {
+				record["error"] = err.Error()
+			}
+			if writeErr := writeJSON(filepath.Join(runDir, "run.json"), record); writeErr != nil {
+				slog.Error("cannot save webhook result", "run_id", id, "error", writeErr)
+			}
+			return err
+		}
+		if scope != nil {
+			scope.Go(run)
+		} else {
+			work.Add(1)
+			go func() { defer work.Done(); _ = run(serverCtx) }()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]string{"run_id": id, "status": "accepted"})
+	})
+}

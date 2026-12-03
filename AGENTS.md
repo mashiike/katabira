@@ -11,21 +11,22 @@ katabira is a Go CLI that runs a workflow as a DAG of nodes:
 
 Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory. A result stores text in `raw`. On success, `output` is a validated object when the node declares an output schema and a string otherwise.
 
-`katabira init` writes a sample project. Its contents come from `sample.go`. `examples/` is a local playground and is not tracked.
+`katabira init` writes a sample project. Its contents come from `sample.go`. `examples/` is a checked-in copy of that sample for reference. Keep its project files synchronized with `sample.go`; generated reports under `examples/reports/` are not tracked.
 
 ## Project files a workflow reads
 
 - `katabira.yml` (or `katabira.yaml`; when both exist, `.yml` wins with a warning):
   - `config-version: v0` is required.
   - `name` and `profile` are top-level keys.
-  - `nodes:` is a tree. Keys starting with `+` (`+provider`, `+model`, `+bash-envs`) set config. Other keys name the next directory or node under `nodes/`. An unknown `+` key is an error, and a path that matches no node logs a warning.
+  - `nodes:` is a tree. Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`) set config. Other keys name the next directory or node under `nodes/`. An unknown `+` key is an error, and a path that matches no node logs a warning.
+  - `endpoints:` lists webhook paths, optional `methods`, an optional `tag`, and an optional structured `input` schema. Missing `tag` selects all nodes; missing `input` accepts a free-form body.
   - `permissions.deny` holds project-wide deny rules.
 - `profiles.yml`: `profiles.<name>.default` (provider and model) and `providers` (auth). Profile values may use `env()` only.
 - `nodes/**/*.yml` (schema files): a list of `nodes:` entries with `name`, an optional `config:` (keys without `+`), and an optional `output:`.
   - `output` describes a flat JSON object. Field types are scalars or arrays of scalars.
   - For Skill nodes, the output schema is added to the agent instruction and the final result is validated against it.
   - For shell nodes, the result is validated against the output schema after the script finishes.
-- `SKILL.md` frontmatter: `agent: {provider, model}`, `metadata: bash-envs`, and `allowed-tools`.
+- `SKILL.md` frontmatter: `agent: {provider, model}`, `metadata: {bash-envs, tags}`, and `allowed-tools`.
 
 ## Node config precedence
 
@@ -36,14 +37,17 @@ From strongest to weakest:
 3. `katabira.yml` `nodes:` (deeper levels win)
 4. the profile's `default`
 
-`provider` and `model` take the strongest value that is set. `bash-envs` are combined from all layers. A Skill node must end with both a provider and a model. The merge lives in `resolveNodeConfigs` (`node_config.go`).
+`provider` and `model` take the strongest value that is set. `bash-envs` and `tags` are combined from all layers. A Skill node must end with both a provider and a model. The merge lives in `resolveNodeConfigs` (`node_config.go`).
 
 ## Templates
 
 Node bodies are rendered with Gonja (`template.go`):
 
 - Two passes: parse (`execute` is false) records `ref()` calls as dependencies; execute (`execute` is true) renders again with real values.
-- Variables: `env`, `ref`, `execute`, `run_id`.
+- Variables: `env`, `ref`, `selected`, `execute`, `run_id`.
+- `run --tag NAME` selects nodes with that tag before preparation. `selected('id')` tests membership, so a shared node can conditionally call `ref()` for only the selected upstream nodes. No tag selects all nodes.
+- `serve` prepares and validates every endpoint DAG at startup. It accepts valid requests with HTTP 202 and executes them asynchronously: goroutines locally, lambroutines internal extension on Lambda. Ridge bridges Lambda HTTP events. Run status is written to `run.json`.
+- Run artifacts default to `<project>/.katabira/runs/` locally and `/tmp/.katabira/runs/` on Lambda; `KATABIRA_RUNS_DIR` overrides the root.
 - At execute time, a `ref()` to a node with no successful result in this run is an error.
 - Enabled control structures: `if`, `for`, `raw`, `set`. `include`, `extends`, `import`, and `macro` are intentionally disabled.
 - To keep literal `{{ }}` in a node body, wrap it in `{% raw %}`. The delimiters are not configurable.

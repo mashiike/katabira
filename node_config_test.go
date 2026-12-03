@@ -93,6 +93,18 @@ sample:
 	}
 }
 
+func TestNodeTagsCombineAcrossConfigLayers(t *testing.T) {
+	tree := parseNodeConfigTree(t, "+tags: [shared]\nsample:\n  +tags: [sample, shared]\n")
+	n := &node{ID: "a", Kind: "shell", ConfigPath: []string{"sample", "a"}, SchemaConfig: nodeConfig{Tags: []string{"schema"}}}
+	n.Meta.Metadata.Tags = "skill shared"
+	if err := resolveNodeConfigs(map[string]*node{"a": n}, tree, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"shared", "sample", "schema", "skill"}; !slices.Equal(n.Config.Tags, want) {
+		t.Fatalf("tags = %v, want %v", n.Config.Tags, want)
+	}
+}
+
 func TestResolveNodeConfigsProfileDefaultIsWeakest(t *testing.T) {
 	profile := &selectedProfile{Name: "local", Config: executionProfile{
 		Default:   profileDefault{Provider: "ollama", Model: "qwen3"},

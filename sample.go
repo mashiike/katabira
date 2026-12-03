@@ -72,7 +72,7 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 		scalars = append(scalars, strings.TrimSpace(string(data)))
 	}
 	files := sampleFiles()
-	files["katabira.yml"] = fmt.Sprintf("config-version: %s\nname: %s\nprofile: main\nnodes:\n  +provider: %s\n  +model: %s\n", append([]any{supportedConfigVersion}, scalars...)...)
+	files["katabira.yml"] = fmt.Sprintf("config-version: %s\nname: %s\nprofile: main\nnodes:\n  +provider: %s\n  +model: %s\nendpoints:\n  - path: /compare/gemini-claude\n    methods: [POST]\n    tag: gemini-claude\n  - path: /compare/gemini-gpt\n    methods: [POST]\n    tag: gemini-gpt\n  - path: /compare/claude-gpt\n    methods: [POST]\n    tag: claude-gpt\n", append([]any{supportedConfigVersion}, scalars...)...)
 	files["profiles.yml"] = `profiles:
   main:
     providers:
@@ -118,6 +118,10 @@ func skillWithAllowedTools(name, description, allowedTools, body string) string 
 	return strings.Replace(skill(name, description, body), "\n---\n\n", "\nallowed-tools: "+allowedTools+"\n---\n\n", 1)
 }
 
+func skillWithTags(source string, tags ...string) string {
+	return strings.Replace(source, "\n---\n\n", "\nmetadata:\n  tags: \""+strings.Join(tags, " ")+"\"\n---\n\n", 1)
+}
+
 const sampleSchema = `nodes:
   - name: criteria
     output:
@@ -149,6 +153,8 @@ const sampleSchema = `nodes:
         description: 比較条件ごとの差をまとめた Markdown
   - name: prepare-report
     description: レポート保存先ディレクトリを作成する
+    config:
+      tags: [gemini-claude, gemini-gpt, claude-gpt]
     output:
       - name: report_dir
         type: string
@@ -162,26 +168,35 @@ const sampleSchema = `nodes:
 func sampleFiles() map[string]string {
 	files := map[string]string{}
 	root := "nodes/sample/"
-	files[root+"criteria/SKILL.md"] = skill("criteria", "入力からLLMの比較条件とレポート保存先を決める", `入力された依頼を整理し、request、比較条件、report_dir を決めてください。
+	files[root+"criteria/SKILL.md"] = skillWithTags(skill("criteria", "入力からLLMの比較条件とレポート保存先を決める", `入力された依頼を整理し、request、比較条件、report_dir を決めてください。
 report_dir は reports/ 配下の相対パスにしてください。入力に保存先の指定があれば、それを reports/ 配下に置いた名前を選んでください。
-report_dir は shell でディレクトリ作成に使われ、レポートはその中に書き込まれます。`)
-	for _, item := range []struct{ id, subject string }{
-		{"gemini", "Google Gemini"},
-		{"claude", "Anthropic Claude"},
-		{"gpt", "OpenAI GPT"},
+report_dir は shell でディレクトリ作成に使われ、レポートはその中に書き込まれます。`), "gemini-claude", "gemini-gpt", "claude-gpt")
+	for _, item := range []struct {
+		id, subject string
+		tags        []string
+	}{
+		{"gemini", "Google Gemini", []string{"gemini-claude", "gemini-gpt"}},
+		{"claude", "Anthropic Claude", []string{"gemini-claude", "claude-gpt"}},
+		{"gpt", "OpenAI GPT", []string{"gemini-gpt", "claude-gpt"}},
 	} {
-		files[root+item.id+"/SKILL.md"] = skillWithAllowedTools(item.id, item.subject+"を比較条件に沿って調べる", "WebSearch WebFetch",
+		files[root+item.id+"/SKILL.md"] = skillWithTags(skillWithAllowedTools(item.id, item.subject+"を比較条件に沿って調べる", "WebSearch WebFetch",
 			"比較条件のノード実行 ID: {{ ref('criteria') }}\n\n"+
 				"ReadNodeResult で request と criteria を取得してください。"+item.subject+" について WebSearch でインターネットを調べ、必要なページを WebFetch で確認してから、比較条件ごとの特徴を整理してください。\n"+
-				"WebSearch または WebFetch がエラーになった場合は事前学習済み知識でまとめ、その旨と情報の限界を findings に含めてください。確認できていない最新情報は断定しないでください。")
+				"WebSearch または WebFetch がエラーになった場合は事前学習済み知識でまとめ、その旨と情報の限界を findings に含めてください。確認できていない最新情報は断定しないでください。"), item.tags...)
 	}
-	files[root+"synthesis/SKILL.md"] = skill("synthesis", "Gemini、Claude、GPT の調査結果を統合する", `次の三つの調査結果を ReadNodeResult で取得してください。
+	files[root+"synthesis/SKILL.md"] = skillWithTags(skill("synthesis", "選択されたモデルの調査結果を統合する", `今回選択された調査結果を ReadNodeResult で取得してください。
 
+{% if selected('gemini') %}
 - Gemini: {{ ref('gemini') }}
+{% endif %}
+{% if selected('claude') %}
 - Claude: {{ ref('claude') }}
+{% endif %}
+{% if selected('gpt') %}
 - GPT: {{ ref('gpt') }}
+{% endif %}
 
-比較条件ごとの差を Markdown の comparison にまとめてください。`)
+比較条件ごとの差を Markdown の comparison にまとめてください。`), "gemini-claude", "gemini-gpt", "claude-gpt")
 	files[root+"schema.yml"] = sampleSchema
 	files[root+"prepare-report.sh"] = `#!/bin/sh
 set -eu
@@ -191,12 +206,12 @@ report_dir=$(jq -er '.output.report_dir | select(type == "string" and length > 0
 mkdir -p -- "$report_dir"
 jq -n --arg dir "$report_dir" '{status:"success", output:{report_dir:$dir}}' > "$KATABIRA_RESULT_FILE"
 `
-	files[root+"write-report/SKILL.md"] = skillWithAllowedTools("write-report", "統合結果をレポートとして保存する", "Edit(reports/**)", `次の二つのノード結果を ReadNodeResult で取得してください。
+	files[root+"write-report/SKILL.md"] = skillWithTags(skillWithAllowedTools("write-report", "統合結果をレポートとして保存する", "Edit(reports/**)", `次の二つのノード結果を ReadNodeResult で取得してください。
 
 - 比較結果: {{ ref('synthesis') }}
 - 保存先の準備結果: {{ ref('prepare-report') }}
 
 比較結果を読みやすい Markdown レポートにして、保存先の準備結果にある report_dir の中の report.md に Write ツールで保存してください。
-Write ツールが返したパスを output.report_path に入れてください。`)
+Write ツールが返したパスを output.report_path に入れてください。`), "gemini-claude", "gemini-gpt", "claude-gpt")
 	return files
 }

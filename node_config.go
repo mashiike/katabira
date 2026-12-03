@@ -17,6 +17,7 @@ type nodeConfig struct {
 	Provider string   `yaml:"provider"`
 	Model    string   `yaml:"model"`
 	BashEnvs []string `yaml:"bash-envs"`
+	Tags     []string `yaml:"tags"`
 }
 
 // nodeConfigTree is the nodes: section of katabira.yml. Keys starting with +
@@ -28,7 +29,7 @@ type nodeConfigTree struct {
 	matched  bool
 }
 
-var nodeConfigKeys = map[string]string{"+provider": "provider", "+model": "model", "+bash-envs": "bash-envs"}
+var nodeConfigKeys = map[string]string{"+provider": "provider", "+model": "model", "+bash-envs": "bash-envs", "+tags": "tags"}
 
 func (t *nodeConfigTree) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.MappingNode {
@@ -57,6 +58,8 @@ func (t *nodeConfigTree) UnmarshalYAML(value *yaml.Node) error {
 			err = item.Decode(&t.config.Model)
 		case "bash-envs":
 			err = item.Decode(&t.config.BashEnvs)
+		case "tags":
+			err = item.Decode(&t.config.Tags)
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", key.Value, err)
@@ -114,6 +117,11 @@ func mergeNodeConfigs(configs ...nodeConfig) nodeConfig {
 				merged.BashEnvs = append(merged.BashEnvs, name)
 			}
 		}
+		for _, tag := range config.Tags {
+			if tag != "" && !slices.Contains(merged.Tags, tag) {
+				merged.Tags = append(merged.Tags, tag)
+			}
+		}
 	}
 	return merged
 }
@@ -124,6 +132,10 @@ func mergeNodeConfigs(configs ...nodeConfig) nodeConfig {
 // must end with both a provider and a model, and when a profile is selected
 // the provider must be configured in it.
 func resolveNodeConfigs(nodes map[string]*node, tree *nodeConfigTree, profile *selectedProfile) error {
+	return resolveNodeConfigsFor(nodes, tree, profile, func(*node) bool { return true })
+}
+
+func resolveNodeConfigsFor(nodes map[string]*node, tree *nodeConfigTree, profile *selectedProfile, validate func(*node) bool) error {
 	if tree == nil {
 		tree = &nodeConfigTree{}
 	}
@@ -139,9 +151,10 @@ func resolveNodeConfigs(nodes map[string]*node, tree *nodeConfigTree, profile *s
 			Provider: n.Meta.Agent.Provider,
 			Model:    n.Meta.Agent.Model,
 			BashEnvs: n.Meta.Metadata.BashEnvs,
+			Tags:     strings.Fields(n.Meta.Metadata.Tags),
 		})
 		n.Config = mergeNodeConfigs(configs...)
-		if n.Kind != "skill" {
+		if n.Kind != "skill" || !validate(n) {
 			continue
 		}
 		if n.Config.Provider == "" || n.Config.Model == "" {

@@ -141,33 +141,37 @@ func loadNodeSchemas(project string, nodes map[string]*node) error {
 // outputJSONSchema builds a JSON Schema for a flat output object. Fields are
 // required unless required: false, and no other keys are allowed.
 func outputJSONSchema(fields []outputField) (string, error) {
+	return fieldJSONSchema(fields, "output")
+}
+
+func fieldJSONSchema(fields []outputField, kind string) (string, error) {
 	if len(fields) == 0 {
-		return "", fmt.Errorf("output must list at least one field")
+		return "", fmt.Errorf("%s must list at least one field", kind)
 	}
 	properties := map[string]any{}
 	required := []string{}
 	for _, field := range fields {
 		if field.Name == "" {
-			return "", fmt.Errorf("output field name is required")
+			return "", fmt.Errorf("%s field name is required", kind)
 		}
 		if _, ok := properties[field.Name]; ok {
-			return "", fmt.Errorf("duplicate output field %q", field.Name)
+			return "", fmt.Errorf("duplicate %s field %q", kind, field.Name)
 		}
 		property := map[string]any{}
 		switch {
 		case scalarOutputTypes[field.Type]:
 			if field.Items != "" {
-				return "", fmt.Errorf("output field %q: items is only for type array", field.Name)
+				return "", fmt.Errorf("%s field %q: items is only for type array", kind, field.Name)
 			}
 			property["type"] = field.Type
 		case field.Type == "array":
 			if !scalarOutputTypes[field.Items] {
-				return "", fmt.Errorf("output field %q: items must be string, number, integer, or boolean", field.Name)
+				return "", fmt.Errorf("%s field %q: items must be string, number, integer, or boolean", kind, field.Name)
 			}
 			property["type"] = "array"
 			property["items"] = map[string]any{"type": field.Items}
 		default:
-			return "", fmt.Errorf("output field %q: type must be string, number, integer, boolean, or array", field.Name)
+			return "", fmt.Errorf("%s field %q: type must be string, number, integer, boolean, or array", kind, field.Name)
 		}
 		if field.Description != "" {
 			property["description"] = field.Description

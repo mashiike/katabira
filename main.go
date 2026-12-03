@@ -15,6 +15,7 @@ import (
 type cli struct {
 	Init  initCmd  `cmd:"" help:"Create a project with a sample workflow."`
 	Run   runCmd   `cmd:"" help:"Run the workflow with a request from standard input."`
+	Serve serveCmd `cmd:"" help:"Serve webhook endpoints asynchronously."`
 	Graph graphCmd `cmd:"" help:"Draw the workflow dependency graph."`
 	Clean cleanCmd `cmd:"" help:"Remove generated run artifacts."`
 }
@@ -27,6 +28,8 @@ Examples:
   katabira graph synthesis --project my-project --depth 2
   katabira clean --project my-project --dry-run
   echo 'Compare these LLMs' | katabira run --project my-project
+  echo 'Compare Gemini and Claude' | katabira run --project my-project --tag gemini-claude
+  katabira serve --project my-project
   katabira run --project my-project --profile main < request.txt`
 
 type initCmd struct {
@@ -38,6 +41,14 @@ type runCmd struct {
 	Profiles string `help:"Profiles YAML file or directory (default: <project>/profiles.yml)."`
 	Profile  string `help:"Profile name (default: katabira.yml default_profile or main)."`
 	Resume   string `help:"Resume a run ID, reusing successful node results."`
+	Tag      string `help:"Run only nodes carrying this tag."`
+}
+
+type serveCmd struct {
+	Project  string `default:"." help:"Project directory."`
+	Profiles string `help:"Profiles YAML file or directory."`
+	Profile  string `help:"Profile name."`
+	Listen   string `default:"127.0.0.1:8080" help:"Local HTTP listen address."`
 }
 
 type graphCmd struct {
@@ -56,7 +67,11 @@ func (c *initCmd) Help() string {
 }
 
 func (c *runCmd) Help() string {
-	return "Read a request from standard input, execute the project workflow, and save run artifacts under .katabira/runs/. In a terminal, type one line and press Enter. Pipe or redirect a file for multiline requests. Use --resume to continue a previous run."
+	return "Read a request from standard input, execute the selected nodes, and save run artifacts under .katabira/runs/. Omit --tag to run all nodes. In a terminal, type one line and press Enter. Pipe or redirect a file for multiline requests. Use --resume to continue a previous run."
+}
+
+func (c *serveCmd) Help() string {
+	return "Serve the webhook endpoints in katabira.yml. Endpoint DAGs are validated at startup; each valid request gets 202 Accepted and runs asynchronously."
 }
 
 func (c *graphCmd) Help() string {
@@ -87,7 +102,11 @@ func (c *runCmd) Run(runtime *cliRuntime) error {
 			return err
 		}
 	}
-	return runProjectWithOptions(runtime.ctx, c.Project, input, runtime.stdout, c.Resume, c.Profiles, c.Profile)
+	return runProjectWithTag(runtime.ctx, c.Project, input, runtime.stdout, c.Resume, c.Profiles, c.Profile, c.Tag)
+}
+
+func (c *serveCmd) Run(runtime *cliRuntime) error {
+	return serveProject(runtime.ctx, c.Project, c.Profiles, c.Profile, c.Listen)
 }
 
 func (c *graphCmd) Run(runtime *cliRuntime) error {
@@ -166,7 +185,7 @@ func normalizeLegacyRunFlags(args []string) []string {
 	}
 	normalized := append([]string(nil), args...)
 	for i := 1; i < len(normalized); i++ {
-		for _, name := range []string{"project", "profiles", "profile", "resume"} {
+		for _, name := range []string{"project", "profiles", "profile", "resume", "tag"} {
 			if normalized[i] == "-"+name || strings.HasPrefix(normalized[i], "-"+name+"=") {
 				normalized[i] = "-" + normalized[i]
 				break

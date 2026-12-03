@@ -36,5 +36,8 @@ go.work.sum
 # Katabira run artifacts
 .katabira/
 
+# Generated reports from the checked-in example
+/examples/reports/
+
 # Built binary
 /katabira
