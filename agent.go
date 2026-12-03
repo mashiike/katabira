@@ -88,7 +88,7 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 		"Use ReadNodeResult for each referenced upstream node. " +
 		"Your final response must be ONLY a JSON object with keys status, output, and optional remarks. " +
 		"Allowed status values: success, failed, skip_downstream. " +
-		"For success, output must be a JSON object. " +
+		"For success, output may be a JSON string or object. " +
 		"Do not wrap the final JSON in Markdown fences."
 	if n.Schema != "" {
 		instruction += "\n\nThe output object must match this JSON Schema:\n" + n.Schema
@@ -163,12 +163,9 @@ func runAgent(ctx context.Context, r *runner.Runner, sessionID, input string, tr
 	if err := os.WriteFile(filepath.Join(nodeDir, "final.txt"), []byte(finalText), 0600); err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
-	var result nodeResult
-	if err := json.Unmarshal([]byte(finalText), &result); err != nil {
-		return nodeResult{Status: "failed", Remarks: "final response is not JSON: " + err.Error()}
-	}
-	if err := validateNodeResult(result, schema); err != nil {
-		return nodeResult{Status: "failed", Remarks: err.Error()}
+	result, err := parseNodeResponse([]byte(finalText), schema)
+	if err != nil {
+		return nodeResult{Status: "failed", RawOutput: result.RawOutput, Remarks: err.Error()}
 	}
 	return result
 }

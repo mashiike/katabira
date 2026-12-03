@@ -9,7 +9,7 @@ katabira is a Go CLI that runs a workflow as a DAG of nodes:
 - Skill nodes: `nodes/**/SKILL.md`, run as LLM agents with Google ADK.
 - Shell nodes: `nodes/**/*.sh`, run with `/bin/sh`.
 
-Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory.
+Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory. A result stores `raw_output`; it stores `structured_output` only when the node declares `output`.
 
 `katabira init` writes a sample project. Its contents come from `sample.go`. `examples/` is a local playground and is not tracked.
 
@@ -24,7 +24,7 @@ Nodes depend on each other through `{{ ref('id') }}` in their templates. Each ru
 - `nodes/**/*.yml` (schema files): a list of `nodes:` entries with `name`, an optional `config:` (keys without `+`), and an optional `output:`.
   - `output` describes a flat JSON object. Field types are scalars or arrays of scalars.
   - For Skill nodes, the output schema is added to the agent instruction and the final result is validated against it.
-  - For shell nodes, the output schema is metadata only.
+  - For shell nodes, the result is validated against the output schema after the script finishes.
 - `SKILL.md` frontmatter: `agent: {provider, model}`, `metadata: bash-envs`, and `allowed-tools`.
 
 ## Node config precedence

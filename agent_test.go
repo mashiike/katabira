@@ -120,6 +120,9 @@ func TestRunSkillWriteToolHonorsProtection(t *testing.T) {
 	if got.Status != "success" {
 		t.Fatalf("result = %+v", got)
 	}
+	if string(got.RawOutput) != `{"report_path":"reports/2026/report.md"}` || len(got.StructuredOutput) != 0 {
+		t.Fatalf("outputs = %+v", got)
+	}
 	if data, err := os.ReadFile(filepath.Join(project, "reports", "2026", "report.md")); err != nil || string(data) != "# report\n" {
 		t.Fatalf("report = %q, %v", data, err)
 	}
@@ -213,6 +216,27 @@ func TestRunSkillGivesAndEnforcesOutputSchema(t *testing.T) {
 			if got.Status != tt.status {
 				t.Fatalf("result = %+v, want status %s", got, tt.status)
 			}
+			if got.Status == "success" && (string(got.RawOutput) != `{"summary":"ok"}` || string(got.StructuredOutput) != `{"summary":"ok"}`) {
+				t.Fatalf("outputs = %+v", got)
+			}
+			if got.Status == "failed" && (string(got.RawOutput) != `{"summary":1}` || len(got.StructuredOutput) != 0) {
+				t.Fatalf("failed output = %+v", got)
+			}
 		})
+	}
+}
+
+func TestRunSkillWithoutOutputSchemaKeepsText(t *testing.T) {
+	project := writeProject(t, map[string]string{"nodes/x.sh": "echo x\n"})
+	scriptedModel(t, finalJSON(`{"status":"success","output":"調査結果の要約"}`))
+	n := &node{ID: "summarize", Kind: "skill", Meta: skillMeta{Name: "summarize", Description: "d"}, Config: nodeConfig{Provider: "gemini", Model: "m"}}
+	runDir := filepath.Join(project, ".katabira", "runs", "r1")
+	nodeDir := filepath.Join(runDir, "nodes", n.ID)
+	if err := os.MkdirAll(nodeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	got := runSkill(t.Context(), project, runDir, nodeDir, n, "summarize", projectConfig{}, "go")
+	if got.Status != "success" || string(got.RawOutput) != `"調査結果の要約"` || len(got.StructuredOutput) != 0 {
+		t.Fatalf("result = %+v", got)
 	}
 }

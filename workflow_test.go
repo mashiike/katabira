@@ -52,8 +52,8 @@ func TestInitAndPrepareSample(t *testing.T) {
 			t.Errorf("%s has no output schema", id)
 		}
 	}
-	if enforcedSchema(nodes["criteria"]) == "" || enforcedSchema(nodes["prepare-report"]) != "" {
-		t.Fatal("only skill node schemas should be enforced")
+	if enforcedSchema(nodes["criteria"]) == "" || enforcedSchema(nodes["prepare-report"]) == "" {
+		t.Fatal("skill and shell node schemas should be enforced")
 	}
 	if nodes["write-report"].Meta.AllowedTools != "Edit(reports/**)" || len(nodes["write-report"].AllowRules) != 1 {
 		t.Fatal("write-report tool declaration was not loaded")
@@ -109,7 +109,11 @@ func TestPrepareReportShell(t *testing.T) {
 		}
 	}
 	reportDir := "reports/example with spaces"
-	result := nodeResult{Status: "success", Output: json.RawMessage(`{"report_dir":"` + reportDir + `"}`)}
+	result := nodeResult{
+		Status:           "success",
+		RawOutput:        json.RawMessage(`{"report_dir":"` + reportDir + `"}`),
+		StructuredOutput: json.RawMessage(`{"report_dir":"` + reportDir + `"}`),
+	}
 	if err := writeJSON(filepath.Join(criteriaDir, "result.json"), result); err != nil {
 		t.Fatal(err)
 	}
@@ -122,9 +126,15 @@ func TestPrepareReportShell(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(shellDir, "rendered.sh"), []byte(prepared), 0600); err != nil {
 		t.Fatal(err)
 	}
-	got := runShell(context.Background(), project, shellDir, prepared)
+	if err := loadNodeSchemas(project, nodes); err != nil {
+		t.Fatal(err)
+	}
+	got := runShell(context.Background(), project, shellDir, prepared, nodes["prepare-report"].Schema)
 	if got.Status != "success" {
 		t.Fatalf("shell result: %+v", got)
+	}
+	if len(got.StructuredOutput) == 0 || len(got.RawOutput) == 0 {
+		t.Fatalf("shell outputs = %+v", got)
 	}
 	if _, err := os.Stat(filepath.Join(project, reportDir)); err != nil {
 		t.Fatal(err)
@@ -159,6 +169,37 @@ func TestRunPersistsFailureAndSkipsDependents(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(runDir, "nodes", "write-report", "result.json")); err != nil {
 		t.Fatalf("skipped result was not persisted: %v", err)
+	}
+}
+
+func TestShellOutputSchemaFailureKeepsRawOutput(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml":     "config-version: v0\nname: test\n",
+		"nodes/schema.yml": "nodes:\n  - name: a\n    output:\n      - {name: count, type: integer}\n",
+		"nodes/a.sh":       `printf '{"status":"success","output":{"count":"bad"}}' > "$KATABIRA_RESULT_FILE"` + "\n",
+	})
+	var stdout strings.Builder
+	if err := runProject(t.Context(), project, strings.NewReader("request"), &stdout); err == nil {
+		t.Fatal("run with invalid shell output unexpectedly succeeded")
+	}
+	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %v, %v", runs, err)
+	}
+	data, err := os.ReadFile(filepath.Join(project, ".katabira", "runs", runs[0].Name(), "nodes", "a", "result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result nodeResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	var raw struct{ Count string }
+	if err := json.Unmarshal(result.RawOutput, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "failed" || raw.Count != "bad" || len(result.StructuredOutput) != 0 {
+		t.Fatalf("result = %+v", result)
 	}
 }
 
@@ -232,8 +273,11 @@ func TestRunRendersTemplateTwiceWithExecute(t *testing.T) {
 	}
 	b := read("b")
 	var output struct{ Run string }
-	if err := json.Unmarshal(b.Output, &output); err != nil {
+	if err := json.Unmarshal(b.RawOutput, &output); err != nil {
 		t.Fatal(err)
+	}
+	if len(b.StructuredOutput) != 0 {
+		t.Errorf("b unexpectedly has structured output: %s", b.StructuredOutput)
 	}
 	if b.Status != "success" || output.Run != runID {
 		t.Errorf("b = %+v; a ran earlier, so the execute-only ref should resolve and run_id should be %s", b, runID)

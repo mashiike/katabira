@@ -66,9 +66,35 @@ type node struct {
 }
 
 type nodeResult struct {
+	Status           string          `json:"status"`
+	RawOutput        json.RawMessage `json:"raw_output,omitempty"`
+	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
+	Remarks          string          `json:"remarks,omitempty"`
+}
+
+// nodeResponse is the fixed control response emitted by a Skill or shell node.
+// The output value is always saved raw and is also saved as structured output
+// only when the node declares an output schema.
+type nodeResponse struct {
 	Status  string          `json:"status"`
 	Output  json.RawMessage `json:"output,omitempty"`
 	Remarks string          `json:"remarks,omitempty"`
+}
+
+func parseNodeResponse(data []byte, schema string) (nodeResult, error) {
+	var response nodeResponse
+	if err := json.Unmarshal(data, &response); err != nil {
+		return nodeResult{}, err
+	}
+	result := nodeResult{Status: response.Status, RawOutput: response.Output, Remarks: response.Remarks}
+	if schema != "" && response.Status == "success" {
+		result.StructuredOutput = bytes.Clone(response.Output)
+	}
+	if err := validateNodeResult(result, schema); err != nil {
+		result.StructuredOutput = nil
+		return result, err
+	}
+	return result, nil
 }
 
 func discover(project string) (map[string]*node, error) {
@@ -486,7 +512,7 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
 	if n.Kind == "shell" {
-		return runShell(ctx, project, nodeDir, rendered)
+		return runShell(ctx, project, nodeDir, rendered, n.Schema)
 	}
 	return runSkill(ctx, project, runDir, nodeDir, n, rendered, cfg, input)
 }
@@ -503,15 +529,11 @@ func refValue(runDir string, caller *node, id string) string {
 }
 
 // enforcedSchema returns the output schema checked against a node's result.
-// Shell node schemas are metadata and are not enforced.
 func enforcedSchema(n *node) string {
-	if n.Kind == "shell" {
-		return ""
-	}
 	return n.Schema
 }
 
-func runShell(ctx context.Context, project, nodeDir, script string) nodeResult {
+func runShell(ctx context.Context, project, nodeDir, script, schema string) nodeResult {
 	resultPath := filepath.Join(nodeDir, "shell-result.json")
 	cmd := exec.CommandContext(ctx, "/bin/sh", filepath.Join(nodeDir, "rendered.sh"))
 	cmd.Dir = project
@@ -529,12 +551,9 @@ func runShell(ctx context.Context, project, nodeDir, script string) nodeResult {
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: "shell did not write result: " + err.Error()}
 	}
-	var result nodeResult
-	if err := json.Unmarshal(data, &result); err != nil {
-		return nodeResult{Status: "failed", Remarks: "invalid shell result: " + err.Error()}
-	}
-	if err := validateNodeResult(result, ""); err != nil {
-		return nodeResult{Status: "failed", Remarks: err.Error()}
+	result, err := parseNodeResponse(data, schema)
+	if err != nil {
+		return nodeResult{Status: "failed", RawOutput: result.RawOutput, Remarks: "invalid shell result: " + err.Error()}
 	}
 	return result
 }
@@ -542,15 +561,21 @@ func runShell(ctx context.Context, project, nodeDir, script string) nodeResult {
 func validateNodeResult(result nodeResult, schema string) error {
 	switch result.Status {
 	case "success":
-		if len(result.Output) == 0 {
+		if len(result.RawOutput) == 0 {
 			return fmt.Errorf("success result has no output")
 		}
-		if err := validateOutput(schema, result.Output); err != nil {
+		if schema != "" && len(result.StructuredOutput) == 0 {
+			return fmt.Errorf("success result has no structured output")
+		}
+		if err := validateOutput(schema, result.StructuredOutput); err != nil {
 			return fmt.Errorf("output schema: %w", err)
 		}
 	case "failed", "skip_downstream":
 	default:
 		return fmt.Errorf("invalid result status %q", result.Status)
+	}
+	if schema == "" && len(result.StructuredOutput) != 0 {
+		return fmt.Errorf("structured output requires an output schema")
 	}
 	return nil
 }
