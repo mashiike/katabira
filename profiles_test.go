@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -53,25 +52,35 @@ func TestProfileResolvesOnlySelectedProvider(t *testing.T) {
 	defer server.Close()
 	t.Setenv("KATABIRA_TEST_OPENAI_KEY", "profile-key")
 	t.Setenv("OPENAI_API_KEY", "ambient-key")
-	selected := &selectedProfile{Name: "main", Config: executionProfile{Providers: map[string]providerProfile{
-		"openai": {
-			Auth:    profileAuth{Type: "api_key", APIKey: "{{ env('KATABIRA_TEST_OPENAI_KEY') }}"},
-			BaseURL: server.URL,
-		},
-		"anthropic": {Auth: profileAuth{Type: "api_key", APIKey: "{{ env('UNSET_KATABIRA_TEST_KEY') }}"}},
-	}}}
-	ctx := withSelectedProfile(t.Context(), selected)
-	llm, err := newModel(ctx, "openai", "test-model")
+	selected := profileFromYAML(t, `providers:
+  openai:
+    auth:
+      type: api_key
+      api_key: "{{ env('KATABIRA_TEST_OPENAI_KEY') }}"
+    base_url: `+server.URL+`
+  anthropic:
+    auth:
+      type: api_key
+      api_key: "{{ env('UNSET_KATABIRA_TEST_KEY') }}"
+`)
+	if err := selected.buildProviders(t.Context(), []string{"openai"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := selected.builtProvider("openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	llm, err := p.Model(t.Context(), "test-model")
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)}}
-	for range llm.GenerateContent(ctx, req, false) {
+	for range llm.GenerateContent(t.Context(), req, false) {
 	}
 	if authorization != "Bearer profile-key" {
 		t.Fatalf("authorization = %q", authorization)
 	}
-	if _, err := newModel(ctx, "claude", "test-model"); err == nil || !strings.Contains(err.Error(), "UNSET_KATABIRA_TEST_KEY") {
+	if err := selected.buildProviders(t.Context(), []string{"claude"}); err == nil || !strings.Contains(err.Error(), "UNSET_KATABIRA_TEST_KEY") {
 		t.Fatalf("missing selected provider key: %v", err)
 	}
 }
@@ -80,10 +89,15 @@ func TestProfileWIFOverridesAmbientAPIKey(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "ambient-key")
 	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://pipelines.actions.githubusercontent.com/token")
 	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-token")
-	selected := &selectedProfile{Name: "main", Config: executionProfile{Providers: map[string]providerProfile{
-		"anthropic": {Auth: profileAuth{Type: "wif", Source: "github", FederationRuleID: "fdrl_test", OrganizationID: "org_test"}},
-	}}}
-	llm, err := newModel(withSelectedProfile(context.Background(), selected), "claude", "test-model")
+	selected := profileFromYAML(t, "providers:\n  anthropic:\n    auth: {type: wif, source: github, federation_rule_id: fdrl_test, organization_id: org_test}\n")
+	if err := selected.buildProviders(t.Context(), []string{"claude"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := selected.builtProvider("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	llm, err := p.Model(t.Context(), "test-model")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -54,7 +54,7 @@ sample:
 `)
 	profile := &selectedProfile{Name: "main", Config: executionProfile{
 		Default:   profileDefault{Provider: "gemini", Model: "profile-model"},
-		Providers: map[string]providerProfile{"gemini": {}, "bedrock": {}, "anthropic": {}},
+		Providers: profileFromYAML(t, "providers: {gemini: {}, bedrock: {}, anthropic: {}}\n").Config.Providers,
 	}}
 	nodes := map[string]*node{
 		"criteria": {ID: "criteria", Kind: "skill", ConfigPath: []string{"sample", "criteria"}},
@@ -108,7 +108,7 @@ func TestNodeTagsCombineAcrossConfigLayers(t *testing.T) {
 func TestResolveNodeConfigsProfileDefaultIsWeakest(t *testing.T) {
 	profile := &selectedProfile{Name: "local", Config: executionProfile{
 		Default:   profileDefault{Provider: "ollama", Model: "qwen3"},
-		Providers: map[string]providerProfile{"ollama": {}},
+		Providers: profileFromYAML(t, "providers: {ollama: {}}\n").Config.Providers,
 	}}
 	tests := []struct {
 		name string
@@ -132,7 +132,7 @@ func TestResolveNodeConfigsProfileDefaultIsWeakest(t *testing.T) {
 }
 
 func TestResolveNodeConfigsErrors(t *testing.T) {
-	withProviders := &selectedProfile{Name: "main", Config: executionProfile{Providers: map[string]providerProfile{"gemini": {}}}}
+	withProviders := profileFromYAML(t, "providers: {gemini: {}}\n")
 	tests := []struct {
 		name    string
 		tree    string

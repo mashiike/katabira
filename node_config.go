@@ -161,7 +161,7 @@ func resolveNodeConfigsFor(nodes map[string]*node, tree *nodeConfigTree, profile
 			return fmt.Errorf("node %s: provider and model are required (set them in katabira.yml nodes:, a schema file's config:, SKILL.md agent:, or the profile default)", id)
 		}
 		if profile != nil {
-			if _, err := profile.provider(n.Config.Provider); err != nil {
+			if _, _, err := profile.configuredProvider(n.Config.Provider); err != nil {
 				return fmt.Errorf("node %s: %w", id, err)
 			}
 		}

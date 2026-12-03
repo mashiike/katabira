@@ -28,6 +28,16 @@ Nodes depend on each other through `{{ ref('id') }}` in their templates. Each ru
   - For shell nodes, the result is validated against the output schema after the script finishes.
 - `SKILL.md` frontmatter: `agent: {provider, model}`, `metadata: {bash-envs, tags}`, and `allowed-tools`.
 
+## Providers
+
+An LLM service is a `provider` (`provider.go`). Its only required method is `Model`, which returns ADK's `model.LLM`. A provider that can search or read the web also implements `webSearcher` or `webFetcher`; without `webFetcher`, WebFetch uses the generic `fetchWeb`.
+
+- Each provider lives in its own `provider_<name>.go` and is listed in `providerRegistry` with its name, aliases, default `profiles.yml` entry, and build function. Adding a provider means adding that file and one registry line.
+- A provider reads only its own `profiles.yml` entry. katabira renders every `env()` in the entry first and passes it as `providerSettings`; `Decode` rejects keys that the provider's settings type does not have.
+- When a project has no `profiles.yml`, the built-in profile configures every registered provider with its defaults. `katabira init` writes the same defaults.
+- `prepareProject` builds the providers used by the selected Skill nodes before any node runs, so a bad credential stops the run (or `serve` startup) early. One provider is shared by every node of a run and, under `serve`, by every request to the same endpoint, so it must be safe for concurrent use.
+- Keep what crosses the `provider` boundary serializable (model names, `model.LLMRequest`/`LLMResponse`, query strings, `webResult`) so that a provider can later run as an external plugin.
+
 ## Node config precedence
 
 From strongest to weakest:

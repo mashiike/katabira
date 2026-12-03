@@ -46,7 +46,7 @@ func runDirectory(project, id string) string {
 	return filepath.Join(root, id)
 }
 
-func prepareEndpoints(project, profilesPath, profileName string) ([]preparedEndpoint, error) {
+func prepareEndpoints(ctx context.Context, project, profilesPath, profileName string) ([]preparedEndpoint, error) {
 	project, err := filepath.Abs(project)
 	if err != nil {
 		return nil, err
@@ -96,7 +96,7 @@ func prepareEndpoints(project, profilesPath, profileName string) ([]preparedEndp
 				return nil, fmt.Errorf("endpoint %s input: %w", ep.Path, err)
 			}
 		}
-		plan, err := prepareProject(project, profilesPath, profileName, ep.Tag, "startup")
+		plan, err := prepareProject(ctx, project, profilesPath, profileName, ep.Tag, "startup")
 		if err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
@@ -136,7 +136,7 @@ func validateExecutableRefs(plan *preparedProject) error {
 }
 
 func serveProject(ctx context.Context, project, profilesPath, profileName, address string) error {
-	endpoints, err := prepareEndpoints(project, profilesPath, profileName)
+	endpoints, err := prepareEndpoints(ctx, project, profilesPath, profileName)
 	if err != nil {
 		return err
 	}

@@ -42,18 +42,16 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	provider, err := ask("Provider (gemini/claude/openai/ollama/bedrock)", "gemini")
+	providerName, err := ask("Provider ("+strings.Join(providerNames(), "/")+")", "gemini")
 	if err != nil {
 		return err
 	}
-	provider = strings.ToLower(provider)
-	switch provider {
-	case "gemini", "claude", "openai", "ollama", "bedrock":
-	default:
-		return fmt.Errorf("unsupported provider %q", provider)
+	providerName = strings.ToLower(providerName)
+	if _, ok := lookupRegistration(providerName); !ok {
+		return fmt.Errorf("unsupported provider %q", providerName)
 	}
 	modelFallback := ""
-	if provider == "gemini" {
+	if canonicalProvider(providerName) == "gemini" {
 		modelFallback = "gemini-flash-latest"
 	}
 	model, err := ask("Default model ID", modelFallback)
@@ -64,7 +62,7 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 		return fmt.Errorf("model ID is required")
 	}
 	var scalars []any
-	for _, value := range []string{name, provider, model} {
+	for _, value := range []string{name, providerName, model} {
 		data, err := yaml.Marshal(value)
 		if err != nil {
 			return err
@@ -73,29 +71,7 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 	}
 	files := sampleFiles()
 	files["katabira.yml"] = fmt.Sprintf("config-version: %s\nname: %s\nprofile: main\nnodes:\n  +provider: %s\n  +model: %s\nendpoints:\n  - path: /compare/gemini-claude\n    methods: [POST]\n    tag: gemini-claude\n  - path: /compare/gemini-gpt\n    methods: [POST]\n    tag: gemini-gpt\n  - path: /compare/claude-gpt\n    methods: [POST]\n    tag: claude-gpt\n", append([]any{supportedConfigVersion}, scalars...)...)
-	files["profiles.yml"] = `profiles:
-  main:
-    providers:
-      gemini:
-        auth:
-          type: api_key
-          api_key: "{{ env('GOOGLE_API_KEY') }}"
-      anthropic:
-        auth:
-          type: api_key
-          api_key: "{{ env('ANTHROPIC_API_KEY') }}"
-      openai:
-        auth:
-          type: api_key
-          api_key: "{{ env('OPENAI_API_KEY') }}"
-      ollama:
-        auth:
-          type: none
-        base_url: "{{ env('OLLAMA_BASE_URL', 'http://localhost:11434/v1') }}"
-      bedrock:
-        auth:
-          type: aws
-`
+	files["profiles.yml"] = sampleProfiles()
 	files[".gitignore"] = ".katabira/\n"
 	for rel, content := range files {
 		file := filepath.Join(path, rel)
@@ -108,6 +84,20 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 	}
 	fmt.Fprintf(output, "Created %s\n", path)
 	return nil
+}
+
+// sampleProfiles returns a profiles.yml whose main profile configures every
+// registered provider with its sample entry.
+func sampleProfiles() string {
+	var out strings.Builder
+	out.WriteString("profiles:\n  main:\n    providers:\n")
+	for _, registration := range providerRegistry {
+		fmt.Fprintf(&out, "      %s:\n", registration.name)
+		for _, line := range strings.Split(strings.TrimSuffix(registration.sampleEntry, "\n"), "\n") {
+			fmt.Fprintf(&out, "        %s\n", line)
+		}
+	}
+	return out.String()
 }
 
 func skill(name, description, body string) string {

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"google.golang.org/adk/v2/model"
 	"gopkg.in/yaml.v3"
 )
 
@@ -17,8 +16,8 @@ type profileFile struct {
 }
 
 type executionProfile struct {
-	Default   profileDefault             `yaml:"default"`
-	Providers map[string]providerProfile `yaml:"providers"`
+	Default   profileDefault       `yaml:"default"`
+	Providers map[string]yaml.Node `yaml:"providers"`
 }
 
 // profileDefault is the provider and model a profile uses for nodes that no
@@ -28,27 +27,33 @@ type profileDefault struct {
 	Model    string `yaml:"model"`
 }
 
-type providerProfile struct {
-	Auth    profileAuth `yaml:"auth,omitempty"`
-	BaseURL string      `yaml:"base_url,omitempty"`
-	Region  string      `yaml:"region,omitempty"`
-}
-
-type profileAuth struct {
-	Type             string `yaml:"type"`
-	APIKey           string `yaml:"api_key,omitempty"`
-	Source           string `yaml:"source,omitempty"`
-	FederationRuleID string `yaml:"federation_rule_id,omitempty"`
-	OrganizationID   string `yaml:"organization_id,omitempty"`
-	ServiceAccountID string `yaml:"service_account_id,omitempty"`
-	WorkspaceID      string `yaml:"workspace_id,omitempty"`
-	Profile          string `yaml:"profile,omitempty"`
-}
-
+// selectedProfile is the profile a run uses. Path is empty for the built-in
+// profile used when a project has no profiles file. providers holds the
+// providers built for the run's Skill nodes by buildProviders.
 type selectedProfile struct {
-	Name   string
-	Path   string
-	Config executionProfile
+	Name           string
+	Path           string
+	Config         executionProfile
+	builtProviders map[string]provider
+}
+
+const builtinProfileName = "built-in"
+
+// builtinProfile configures every registered provider with its defaults, so a
+// project without a profiles file reads credentials from the environment.
+func builtinProfile() (*selectedProfile, error) {
+	providers := map[string]yaml.Node{}
+	for _, registration := range providerRegistry {
+		var entry yaml.Node
+		if err := yaml.Unmarshal([]byte(registration.sampleEntry), &entry); err != nil {
+			return nil, fmt.Errorf("provider %s sample entry: %w", registration.name, err)
+		}
+		if len(entry.Content) == 0 {
+			return nil, fmt.Errorf("provider %s has an empty sample entry", registration.name)
+		}
+		providers[registration.name] = *entry.Content[0]
+	}
+	return &selectedProfile{Name: builtinProfileName, Config: executionProfile{Providers: providers}}, nil
 }
 
 type selectedProfileKey struct{}
@@ -80,7 +85,7 @@ func loadSelectedProfile(project, path, name, defaultName string) (*selectedProf
 	}
 	data, err := os.ReadFile(absolutePath)
 	if os.IsNotExist(err) && !explicitPath && name == "" && defaultName == "" {
-		return nil, nil
+		return builtinProfile()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("profiles file %s: %w", absolutePath, err)
@@ -107,58 +112,60 @@ func loadSelectedProfile(project, path, name, defaultName string) (*selectedProf
 	return &selectedProfile{Name: name, Path: absolutePath, Config: profile}, nil
 }
 
-func canonicalProvider(provider string) string {
-	switch strings.ToLower(provider) {
-	case "claude", "anthropic":
-		return "anthropic"
-	case "google", "gemini":
-		return "gemini"
-	default:
-		return strings.ToLower(provider)
+// configuredProvider returns the registration of the named provider and its settings in the profile.
+func (p *selectedProfile) configuredProvider(name string) (providerRegistration, *yaml.Node, error) {
+	registration, ok := lookupRegistration(name)
+	if !ok {
+		return providerRegistration{}, nil, fmt.Errorf("unsupported provider %q (choose %s)", name, strings.Join(providerNames(), ", "))
 	}
-}
-
-func (p *selectedProfile) provider(name string) (providerProfile, error) {
-	want := canonicalProvider(name)
-	var found *providerProfile
+	var found *yaml.Node
 	for key, value := range p.Config.Providers {
-		if canonicalProvider(key) != want {
+		if canonicalProvider(key) != registration.name {
 			continue
 		}
 		if found != nil {
-			return providerProfile{}, fmt.Errorf("profile %q has duplicate aliases for provider %q", p.Name, want)
+			return providerRegistration{}, nil, fmt.Errorf("profile %q has duplicate aliases for provider %q", p.Name, registration.name)
 		}
 		found = &value
 	}
 	if found == nil {
-		return providerProfile{}, fmt.Errorf("provider %q is not configured in profile %q", name, p.Name)
+		return providerRegistration{}, nil, fmt.Errorf("provider %q is not configured in profile %q", name, p.Name)
 	}
-	return *found, nil
+	return registration, found, nil
 }
 
-func (p *selectedProfile) model(ctx context.Context, provider, modelName string) (model.LLM, error) {
-	entry, err := p.provider(provider)
-	if err != nil {
-		return nil, err
+// buildProviders builds each named provider from the profile once.
+func (p *selectedProfile) buildProviders(ctx context.Context, names []string) error {
+	if p.builtProviders == nil {
+		p.builtProviders = map[string]provider{}
 	}
-	resolve := func(field, raw string) (string, error) {
-		value, err := renderProfileValue(raw)
+	for _, name := range names {
+		registration, entry, err := p.configuredProvider(name)
 		if err != nil {
-			return "", fmt.Errorf("profile %q provider %q field %s: %w", p.Name, provider, field, err)
+			return err
 		}
-		return value, nil
+		canonical := registration.name
+		if p.builtProviders[canonical] != nil {
+			continue
+		}
+		settings, err := newProviderSettings(entry)
+		if err != nil {
+			return fmt.Errorf("profile %q provider %q: %w", p.Name, canonical, err)
+		}
+		built, err := registration.build(ctx, settings)
+		if err != nil {
+			return fmt.Errorf("profile %q provider %q: %w", p.Name, canonical, err)
+		}
+		p.builtProviders[canonical] = built
 	}
-	authType, err := resolve("auth.type", entry.Auth.Type)
-	if err != nil {
-		return nil, err
+	return nil
+}
+
+// builtProvider returns the provider buildProviders built for name.
+func (p *selectedProfile) builtProvider(name string) (provider, error) {
+	built := p.builtProviders[canonicalProvider(name)]
+	if built == nil {
+		return nil, fmt.Errorf("provider %q was not prepared for this run", name)
 	}
-	baseURL, err := resolve("base_url", entry.BaseURL)
-	if err != nil {
-		return nil, err
-	}
-	region, err := resolve("region", entry.Region)
-	if err != nil {
-		return nil, err
-	}
-	return newProfileModel(ctx, canonicalProvider(provider), modelName, entry.Auth, authType, baseURL, region, resolve)
+	return built, nil
 }

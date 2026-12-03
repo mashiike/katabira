@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -40,7 +39,11 @@ func TestBedrockModelSignsRequestWithAWSConfig(t *testing.T) {
 	})
 	t.Cleanup(func() { http.DefaultTransport = oldTransport })
 	name := "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-	llm, err := newModel(t.Context(), "bedrock", name)
+	p, err := providerFromYAML(t, "bedrock", "auth: {type: aws}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	llm, err := p.Model(t.Context(), name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,15 +72,14 @@ func TestBedrockProfileSelectsAWSAuth(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test-key")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
 	t.Setenv("AWS_REGION", "us-west-2")
-	selected := &selectedProfile{Name: "main", Config: executionProfile{Providers: map[string]providerProfile{
-		"bedrock": {Auth: profileAuth{Type: "aws"}, Region: "{{ env('BEDROCK_TEST_REGION', 'us-east-1') }}"},
-	}}}
-	llm, err := newModel(withSelectedProfile(context.Background(), selected), "bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")
-	if err != nil || llm == nil {
-		t.Fatalf("model = %T, err = %v", llm, err)
+	p, err := providerFromYAML(t, "bedrock", "auth: {type: aws}\nregion: \"{{ env('BEDROCK_TEST_REGION', 'us-east-1') }}\"\n")
+	if err != nil {
+		t.Fatal(err)
 	}
-	selected.Config.Providers["bedrock"] = providerProfile{Auth: profileAuth{Type: "api_key"}, Region: "us-east-1"}
-	if _, err := newModel(withSelectedProfile(context.Background(), selected), "bedrock", "test-model"); err == nil || !strings.Contains(err.Error(), "auth.type: aws") {
+	if p.(*bedrockProvider).cfg.Region != "us-east-1" {
+		t.Fatalf("region = %q", p.(*bedrockProvider).cfg.Region)
+	}
+	if _, err := providerFromYAML(t, "bedrock", "auth: {type: api_key}\nregion: us-east-1\n"); err == nil || !strings.Contains(err.Error(), "auth.type: aws") {
 		t.Fatalf("invalid Bedrock auth error = %v", err)
 	}
 }

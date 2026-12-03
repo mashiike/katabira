@@ -21,8 +21,6 @@ import (
 
 //go:generate go run go.uber.org/mock/mockgen@v0.6.0 -destination=llm_mock_test.go -package=main google.golang.org/adk/v2/model LLM
 
-var modelFactory = newModel
-
 type readNodeArgs struct {
 	NodeExecutionID string `json:"node_execution_id"`
 }
@@ -32,7 +30,15 @@ type readNodeResponse struct {
 }
 
 func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, rendered string, cfg projectConfig, input string) nodeResult {
-	model, err := modelFactory(ctx, n.Config.Provider, n.Config.Model)
+	profile := profileFromContext(ctx)
+	if profile == nil {
+		return nodeResult{Status: "failed", Remarks: "no profile is selected for this run"}
+	}
+	nodeProvider, err := profile.builtProvider(n.Config.Provider)
+	if err != nil {
+		return nodeResult{Status: "failed", Remarks: err.Error()}
+	}
+	model, err := nodeProvider.Model(ctx, n.Config.Model)
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
@@ -44,7 +50,7 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
-	if profile := profileFromContext(ctx); profile != nil {
+	if profile.Path != "" {
 		if err := policy.protectProfile(profile.Path); err != nil {
 			return nodeResult{Status: "failed", Remarks: err.Error()}
 		}
@@ -54,11 +60,11 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
 	if policy.hasTool("WebFetch", "WebSearch") {
-		webTools, err := providerWebTools(ctx, n.Config.Provider, n.Config.Model, policy.hasTool("WebSearch"), policy.hasTool("WebFetch"))
+		web, err := webTools(nodeProvider, n.Config.Provider, n.Config.Model, policy.hasTool("WebSearch"), policy.hasTool("WebFetch"))
 		if err != nil {
 			return nodeResult{Status: "failed", Remarks: err.Error()}
 		}
-		tools = append(tools, webTools...)
+		tools = append(tools, web...)
 	}
 	if len(n.Deps) > 0 {
 		readTool, err := functiontool.New(functiontool.Config{

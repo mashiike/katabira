@@ -22,7 +22,7 @@ func TestSampleEndpointsBuildTwoModelDAGs(t *testing.T) {
 	for _, name := range []string{"GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"} {
 		t.Setenv(name, "test")
 	}
-	endpoints, err := prepareEndpoints(project, "", "")
+	endpoints, err := prepareEndpoints(t.Context(), project, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,12 +42,23 @@ func TestSampleEndpointsBuildTwoModelDAGs(t *testing.T) {
 			t.Errorf("%s: synthesis deps = %v", ep.config.Tag, ep.plan.nodes["synthesis"].Deps)
 		}
 	}
-	all, err := prepareProject(project, "", "", "", "all")
+	all, err := prepareProject(t.Context(), project, "", "", "", "all")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(all.nodes) != 7 || len(all.nodes["synthesis"].Deps) != 3 {
 		t.Fatalf("all nodes = %d, deps = %v", len(all.nodes), all.nodes["synthesis"].Deps)
+	}
+}
+
+func TestServeStartupFailsWithoutProviderCredentials(t *testing.T) {
+	project := filepath.Join(t.TempDir(), "sample")
+	if err := initProject(project, strings.NewReader("\n\n\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_API_KEY", "")
+	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `provider "gemini"`) {
+		t.Fatalf("startup error = %v", err)
 	}
 }
 
@@ -58,7 +69,7 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 		"nodes/a.sh":       "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 		"nodes/b.sh":       "printf '{\"status\":\"success\",\"output\":\"b\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 	})
-	endpoints, err := prepareEndpoints(project, "", "")
+	endpoints, err := prepareEndpoints(t.Context(), project, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +133,7 @@ func TestEndpointRejectsUnselectedDependencyAtStartup(t *testing.T) {
 		"nodes/a.sh":       "echo a\n",
 		"nodes/b.sh":       "# {{ ref('a') }}\n",
 	})
-	if _, err := prepareEndpoints(project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown ref "a"`) {
+	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown ref "a"`) {
 		t.Fatalf("prepare error = %v", err)
 	}
 }
@@ -132,7 +143,7 @@ func TestEndpointRejectsUnknownSelectedNodeAtStartup(t *testing.T) {
 		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n",
 		"nodes/a.sh":   "{% if selected('typo') %}echo nope{% endif %}\n",
 	})
-	if _, err := prepareEndpoints(project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown selected node "typo"`) {
+	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown selected node "typo"`) {
 		t.Fatalf("prepare error = %v", err)
 	}
 }
@@ -143,7 +154,7 @@ func TestEndpointRejectsExecuteOnlyRefAtStartup(t *testing.T) {
 		"nodes/a.sh":   "echo a\n",
 		"nodes/b.sh":   "{% if execute %}# {{ ref('a') }}{% endif %}\n",
 	})
-	if _, err := prepareEndpoints(project, "", ""); err == nil || !strings.Contains(err.Error(), `was not declared during preparation`) {
+	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `was not declared during preparation`) {
 		t.Fatalf("prepare error = %v", err)
 	}
 }
@@ -153,7 +164,7 @@ func TestEndpointRejectsEmptyInputSchema(t *testing.T) {
 		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    input: []\n",
 		"nodes/a.sh":   "echo a\n",
 	})
-	if _, err := prepareEndpoints(project, "", ""); err == nil || !strings.Contains(err.Error(), "input must list at least one field") {
+	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), "input must list at least one field") {
 		t.Fatalf("prepare error = %v", err)
 	}
 }

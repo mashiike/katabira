@@ -141,15 +141,32 @@ func TestPrepareReportShell(t *testing.T) {
 	}
 }
 
-func TestRunPersistsFailureAndSkipsDependents(t *testing.T) {
+func TestRunStopsBeforeNodesWhenProviderCannotBeBuilt(t *testing.T) {
 	t.Setenv("GOOGLE_API_KEY", "")
 	project := filepath.Join(t.TempDir(), "project")
 	if err := initProject(project, strings.NewReader("\n\n"), io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var output strings.Builder
+	err := runProject(context.Background(), project, strings.NewReader("比較してください"), &output)
+	if err == nil || !strings.Contains(err.Error(), `provider "gemini"`) || !strings.Contains(err.Error(), "auth.api_key") {
+		t.Fatalf("run without API key: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(project, ".katabira", "runs")); !os.IsNotExist(err) {
+		t.Fatalf("run directory was created: %v", err)
+	}
+}
+
+func TestRunPersistsFailureAndSkipsDependents(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "test")
+	project := filepath.Join(t.TempDir(), "project")
+	if err := initProject(project, strings.NewReader("\n\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	withScriptedModel(t, finalJSON(`{"status":"failed","remarks":"model failed"}`))
+	var output strings.Builder
 	if err := runProject(context.Background(), project, strings.NewReader("比較してください"), &output); err == nil {
-		t.Fatal("run without API key unexpectedly succeeded")
+		t.Fatal("run with a failing node unexpectedly succeeded")
 	}
 	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
 	if err != nil || len(runs) != 1 {

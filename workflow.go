@@ -372,14 +372,14 @@ func runProjectWithTag(ctx context.Context, project string, input io.Reader, std
 	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
 		return fmt.Errorf("invalid run ID %q", runID)
 	}
-	plan, err := prepareProject(project, profilesPath, profileName, tag, runID)
+	plan, err := prepareProject(ctx, project, profilesPath, profileName, tag, runID)
 	if err != nil {
 		return err
 	}
 	return runPreparedProject(ctx, plan, input, stdout, resumeID, runID)
 }
 
-func prepareProject(project, profilesPath, profileName, tag, runID string) (*preparedProject, error) {
+func prepareProject(ctx context.Context, project, profilesPath, profileName, tag, runID string) (*preparedProject, error) {
 	project, err := filepath.Abs(project)
 	if err != nil {
 		return nil, err
@@ -430,6 +430,16 @@ func prepareProject(project, profilesPath, profileName, tag, runID string) (*pre
 	if err := prepareNodesForSelection(nodes, known, runDir); err != nil {
 		return nil, err
 	}
+	var providers []string
+	for _, n := range nodes {
+		if n.Kind == "skill" {
+			providers = append(providers, n.Config.Provider)
+		}
+	}
+	slices.Sort(providers)
+	if err := profile.buildProviders(ctx, providers); err != nil {
+		return nil, err
+	}
 	order, _ := topoOrder(nodes)
 	return &preparedProject{project: project, cfg: cfg, profile: profile, nodes: nodes, known: known, order: order, tag: tag}, nil
 }
@@ -440,11 +450,8 @@ func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Rea
 
 func executePreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string, allowEmpty bool) error {
 	project, cfg, profile, nodes, order := plan.project, plan.cfg, plan.profile, plan.nodes, plan.order
-	selectedProfilePath := ""
-	if profile != nil {
-		ctx = withSelectedProfile(ctx, profile)
-		selectedProfilePath = profile.Path
-	}
+	ctx = withSelectedProfile(ctx, profile)
+	selectedProfilePath := profile.Path
 	runDir := runDirectory(project, runID)
 	var request []byte
 	var err error

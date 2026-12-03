@@ -24,38 +24,29 @@ import (
 
 const claudeWIFAudience = "https://api.anthropic.com"
 
-// The ADK Anthropic adapter currently requires a static credential at construction.
-// This wrapper obtains a fresh WIF access token before each model request, reusing
-// it until shortly before expiry. The ADK adapter is created for each request.
-type claudeWIFModel struct {
-	name          string
+// claudeWIFTokens obtains Anthropic access tokens through workload identity
+// federation and reuses each token until shortly before it expires. One value
+// is shared by every model and web call of a provider.
+type claudeWIFTokens struct {
 	identityToken func(context.Context) (string, error)
 	exchange      func(context.Context, string) (*config.Credentials, error)
 	mu            sync.Mutex
 	credentials   *config.Credentials
+}
+
+// claudeWIFModel is a Claude model authenticated with WIF. The ADK Anthropic
+// adapter requires a static credential at construction, so this wrapper gets
+// an access token and creates the adapter for each request.
+type claudeWIFModel struct {
+	name   string
+	tokens *claudeWIFTokens
 
 	// Only set by tests. Production requests always use Anthropic's default URL.
 	baseURL    string
 	httpClient *http.Client
 }
 
-func newClaudeWIFModel(modelName string) (model.LLM, error) {
-	if strings.TrimSpace(os.Getenv("ANTHROPIC_WIF_SOURCE")) == "" {
-		return nil, fmt.Errorf("ANTHROPIC_API_KEY or ANTHROPIC_WIF_SOURCE (aws, github, gcloud) is required for Claude")
-	}
-	if os.Getenv("ANTHROPIC_BASE_URL") != "" {
-		return nil, fmt.Errorf("ANTHROPIC_BASE_URL is not supported with Claude WIF")
-	}
-	return newClaudeWIFModelFromProfile(modelName, profileAuth{
-		Source:           os.Getenv("ANTHROPIC_WIF_SOURCE"),
-		FederationRuleID: os.Getenv("ANTHROPIC_FEDERATION_RULE_ID"),
-		OrganizationID:   os.Getenv("ANTHROPIC_ORGANIZATION_ID"),
-		ServiceAccountID: os.Getenv("ANTHROPIC_SERVICE_ACCOUNT_ID"),
-		WorkspaceID:      os.Getenv("ANTHROPIC_WORKSPACE_ID"),
-	})
-}
-
-func newClaudeWIFModelFromProfile(modelName string, auth profileAuth) (model.LLM, error) {
+func newClaudeWIFTokens(auth anthropicAuth) (*claudeWIFTokens, error) {
 	source := strings.ToLower(strings.TrimSpace(auth.Source))
 	if source == "" {
 		return nil, fmt.Errorf("Claude WIF requires auth.source (aws, github, gcloud)")
@@ -75,8 +66,7 @@ func newClaudeWIFModelFromProfile(modelName string, auth profileAuth) (model.LLM
 		ServiceAccountID: strings.TrimSpace(auth.ServiceAccountID),
 		WorkspaceID:      strings.TrimSpace(auth.WorkspaceID),
 	}
-	return &claudeWIFModel{
-		name:          modelName,
+	return &claudeWIFTokens{
 		identityToken: identityToken,
 		exchange: func(ctx context.Context, assertion string) (*config.Credentials, error) {
 			request := params
@@ -181,30 +171,30 @@ func gcloudIdentityToken(ctx context.Context) (string, error) {
 
 func (m *claudeWIFModel) Name() string { return m.name }
 
-func (m *claudeWIFModel) accessToken(ctx context.Context) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.credentials != nil && m.credentials.ExpiresAt != nil && time.Until(*m.credentials.ExpiresAt) > time.Minute {
-		return m.credentials.AccessToken, nil
+func (tokens *claudeWIFTokens) accessToken(ctx context.Context) (string, error) {
+	tokens.mu.Lock()
+	defer tokens.mu.Unlock()
+	if tokens.credentials != nil && tokens.credentials.ExpiresAt != nil && time.Until(*tokens.credentials.ExpiresAt) > time.Minute {
+		return tokens.credentials.AccessToken, nil
 	}
-	assertion, err := m.identityToken(ctx)
+	assertion, err := tokens.identityToken(ctx)
 	if err != nil {
 		return "", err
 	}
-	credentials, err := m.exchange(ctx, assertion)
+	credentials, err := tokens.exchange(ctx, assertion)
 	if err != nil {
 		return "", fmt.Errorf("exchange Claude WIF identity token: %w", err)
 	}
 	if credentials == nil || credentials.AccessToken == "" {
 		return "", fmt.Errorf("Claude WIF exchange returned no access token")
 	}
-	m.credentials = credentials
+	tokens.credentials = credentials
 	return credentials.AccessToken, nil
 }
 
 func (m *claudeWIFModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		token, err := m.accessToken(ctx)
+		token, err := m.tokens.accessToken(ctx)
 		if err != nil {
 			yield(nil, err)
 			return

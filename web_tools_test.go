@@ -26,7 +26,7 @@ func TestWebToolPermissionRules(t *testing.T) {
 	if !policy.hasTool("WebFetch") || policy.hasTool("WebSearch") {
 		t.Fatal("WebFetch permission unexpectedly enabled WebSearch")
 	}
-	tools, err := providerWebTools(context.Background(), "ollama", "unused", false, true)
+	tools, err := webTools(&ollamaProvider{}, "ollama", "unused", false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,8 @@ func (f *fakeAgentCoreSearch) InvokeWebSearch(_ context.Context, input *bedrocka
 
 func TestAgentCoreWebSearch(t *testing.T) {
 	fake := &fakeAgentCoreSearch{}
-	result, err := bedrockWebBackend(fake).search(context.Background(), "query")
+	bedrock := &bedrockProvider{agentCore: fake}
+	result, err := bedrock.WebSearch(context.Background(), "unused", "query")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +59,7 @@ func TestAgentCoreWebSearch(t *testing.T) {
 	if len(result.Sources) != 1 || result.Sources[0].URL != "https://example.com" || !strings.Contains(result.Content, "Description") {
 		t.Fatalf("result = %+v", result)
 	}
-	if _, err := bedrockWebBackend(fake).search(context.Background(), strings.Repeat("x", 201)); err == nil {
+	if _, err := bedrock.WebSearch(context.Background(), "unused", strings.Repeat("x", 201)); err == nil {
 		t.Fatal("expected overlong query rejection")
 	}
 }

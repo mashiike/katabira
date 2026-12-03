@@ -16,59 +16,9 @@ import (
 	"google.golang.org/genai"
 )
 
-func TestProviderSelection(t *testing.T) {
-	for _, tt := range []struct {
-		provider string
-		key      string
-	}{
-		{"gemini", "GOOGLE_API_KEY"},
-		{"claude", "ANTHROPIC_API_KEY"},
-		{"openai", "OPENAI_API_KEY"},
-	} {
-		t.Run(tt.provider, func(t *testing.T) {
-			t.Setenv(tt.key, "")
-			if tt.provider == "claude" {
-				t.Setenv("ANTHROPIC_WIF_SOURCE", "")
-			}
-			if _, err := newModel(t.Context(), tt.provider, "test-model"); err == nil || !strings.Contains(err.Error(), tt.key) {
-				t.Fatalf("missing credential error = %v", err)
-			}
-			t.Setenv(tt.key, "test-key")
-			if _, err := newModel(t.Context(), tt.provider, "test-model"); err != nil {
-				t.Fatalf("construct %s model: %v", tt.provider, err)
-			}
-		})
-	}
-}
-
-func TestClaudeWIFSelectionAndCredentialPrecedence(t *testing.T) {
-	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv("ANTHROPIC_WIF_SOURCE", "github")
-	t.Setenv("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_test")
-	t.Setenv("ANTHROPIC_ORGANIZATION_ID", "org_test")
-	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://pipelines.actions.githubusercontent.com/token")
-	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-token")
-	llm, err := newModel(t.Context(), "claude", "test-model")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := llm.(*claudeWIFModel); !ok {
-		t.Fatalf("model type = %T, want WIF wrapper", llm)
-	}
-	t.Setenv("ANTHROPIC_API_KEY", "test-key")
-	llm, err = newModel(t.Context(), "claude", "test-model")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := llm.(*claudeWIFModel); ok {
-		t.Fatal("API key did not take precedence over WIF")
-	}
-}
-
 func TestClaudeWIFRefreshesExpiredAccessToken(t *testing.T) {
 	var identityCalls, exchanges int
-	m := &claudeWIFModel{
-		name: "test-model",
+	m := &claudeWIFTokens{
 		identityToken: func(context.Context) (string, error) {
 			identityCalls++
 			return "assertion", nil
@@ -172,10 +122,12 @@ func TestClaudeWIFRequestUsesOAuthBearerHeader(t *testing.T) {
 	defer server.Close()
 	expiry := time.Now().Add(5 * time.Minute)
 	m := &claudeWIFModel{
-		name:          "test-model",
-		identityToken: func(context.Context) (string, error) { return "assertion", nil },
-		exchange: func(context.Context, string) (*config.Credentials, error) {
-			return &config.Credentials{AccessToken: "access-token", ExpiresAt: &expiry}, nil
+		name: "test-model",
+		tokens: &claudeWIFTokens{
+			identityToken: func(context.Context) (string, error) { return "assertion", nil },
+			exchange: func(context.Context, string) (*config.Credentials, error) {
+				return &config.Credentials{AccessToken: "access-token", ExpiresAt: &expiry}, nil
+			},
 		},
 		baseURL:    server.URL,
 		httpClient: server.Client(),
@@ -195,6 +147,22 @@ func TestClaudeWIFRequestUsesOAuthBearerHeader(t *testing.T) {
 	}
 }
 
+func builtinProfileModel(t *testing.T, providerName, modelName string) (model.LLM, error) {
+	t.Helper()
+	profile, err := builtinProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.buildProviders(t.Context(), []string{providerName}); err != nil {
+		return nil, err
+	}
+	p, err := profile.builtProvider(providerName)
+	if err != nil {
+		return nil, err
+	}
+	return p.Model(t.Context(), modelName)
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -209,7 +177,7 @@ func TestOllamaUsesChatEndpointAndNeverForwardsOpenAIKey(t *testing.T) {
 	defer server.Close()
 	t.Setenv("OPENAI_API_KEY", "must-not-be-forwarded")
 	t.Setenv("OLLAMA_BASE_URL", server.URL+"/v1")
-	llm, err := newModel(t.Context(), "ollama", "qwen3:1.7b")
+	llm, err := builtinProfileModel(t, "ollama", "qwen3:1.7b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +190,7 @@ func TestOllamaUsesChatEndpointAndNeverForwardsOpenAIKey(t *testing.T) {
 }
 
 func TestInitProviderChoice(t *testing.T) {
-	for _, provider := range []string{"gemini", "claude", "openai", "ollama"} {
+	for _, provider := range []string{"gemini", "google", "claude", "anthropic", "openai", "ollama", "bedrock"} {
 		t.Run(provider, func(t *testing.T) {
 			project := filepath.Join(t.TempDir(), "project")
 			input := strings.NewReader("example\n" + provider + "\nmodel-id\n")
@@ -244,11 +212,30 @@ func TestInitProviderChoice(t *testing.T) {
 	}
 }
 
+func TestInitDefaultModelAndUnsupportedProvider(t *testing.T) {
+	project := filepath.Join(t.TempDir(), "project")
+	if err := initProject(project, strings.NewReader("example\ngoogle\n\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(project, "katabira.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseProjectConfig(data)
+	if err != nil || cfg.Nodes.config.Model != "gemini-flash-latest" {
+		t.Fatalf("model = %q, %v", cfg.Nodes.config.Model, err)
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	if err := initProject(other, strings.NewReader("example\nmistral\nm\n"), io.Discard); err == nil || !strings.Contains(err.Error(), "unsupported provider") {
+		t.Fatalf("unsupported provider error = %v", err)
+	}
+}
+
 func TestOllamaLive(t *testing.T) {
 	if os.Getenv("KATABIRA_OLLAMA_LIVE") != "1" {
 		t.Skip("set KATABIRA_OLLAMA_LIVE=1 to use the local Ollama server")
 	}
-	llm, err := newModel(t.Context(), "ollama", "qwen3:0.6b")
+	llm, err := builtinProfileModel(t, "ollama", "qwen3:0.6b")
 	if err != nil {
 		t.Fatal(err)
 	}
