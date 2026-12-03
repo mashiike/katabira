@@ -1,0 +1,87 @@
+# AGENTS.md
+
+Guidance for coding agents (Codex, Claude Code, and others) working on katabira.
+
+## What katabira is
+
+katabira is a Go CLI that runs a workflow as a DAG of nodes:
+
+- Skill nodes: `nodes/**/SKILL.md`, run as LLM agents with Google ADK.
+- Shell nodes: `nodes/**/*.sh`, run with `/bin/sh`.
+
+Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory.
+
+`katabira init` writes a sample project. Its contents come from `sample.go`. `examples/` is a local playground and is not tracked.
+
+## Project files a workflow reads
+
+- `katabira.yml` (or `katabira.yaml`; when both exist, `.yml` wins with a warning):
+  - `config-version: v0` is required.
+  - `name` and `profile` are top-level keys.
+  - `nodes:` is a tree. Keys starting with `+` (`+provider`, `+model`, `+bash-envs`) set config. Other keys name the next directory or node under `nodes/`. An unknown `+` key is an error, and a path that matches no node logs a warning.
+  - `permissions.deny` holds project-wide deny rules.
+- `profiles.yml`: `profiles.<name>.default` (provider and model) and `providers` (auth). Profile values may use `env()` only.
+- `nodes/**/*.yml` (schema files): a list of `nodes:` entries with `name`, an optional `config:` (keys without `+`), and an optional `output:`.
+  - `output` describes a flat JSON object. Field types are scalars or arrays of scalars.
+  - For Skill nodes, the output schema is added to the agent instruction and the final result is validated against it.
+  - For shell nodes, the output schema is metadata only.
+- `SKILL.md` frontmatter: `agent: {provider, model}`, `metadata: bash-envs`, and `allowed-tools`.
+
+## Node config precedence
+
+From strongest to weakest:
+
+1. `SKILL.md` frontmatter
+2. the schema file's `config:`
+3. `katabira.yml` `nodes:` (deeper levels win)
+4. the profile's `default`
+
+`provider` and `model` take the strongest value that is set. `bash-envs` are combined from all layers. A Skill node must end with both a provider and a model. The merge lives in `resolveNodeConfigs` (`node_config.go`).
+
+## Templates
+
+Node bodies are rendered with Gonja (`template.go`):
+
+- Two passes: parse (`execute` is false) records `ref()` calls as dependencies; execute (`execute` is true) renders again with real values.
+- Variables: `env`, `ref`, `execute`, `run_id`.
+- At execute time, a `ref()` to a node with no successful result in this run is an error.
+- Enabled control structures: `if`, `for`, `raw`, `set`. `include`, `extends`, `import`, and `macro` are intentionally disabled.
+- To keep literal `{{ }}` in a node body, wrap it in `{% raw %}`. The delimiters are not configurable.
+- The `shell_quote` filter quotes a value for `/bin/sh`.
+- Undefined variables are errors (`StrictUndefined`).
+- A failed `env()` or `ref()` call fails the render even if a filter such as `default` swallowed it (`callErrors`).
+
+## Tool permissions
+
+Skill-node tools (`Read`, `Glob`, `Grep`, `Write`, `Bash`, `ReadNodeResult`, web tools) are granted through the `allowed-tools` field of the Agent Skills specification. The code is in `permissions.go`.
+
+- Built-in denies cannot be removed (`builtinDenyTokens`): `katabira.yml`/`.yaml`, `nodes/**`, and `.mcp.json` are not editable; `profiles.yml`/`.yaml` and `.katabira/**` are not readable.
+- By default, file tools may access only the project directory and the temp directories.
+- Bash commands are parsed as POSIX sh, and only simple commands joined by `&&`, `||`, `;`, and `|` are allowed.
+
+When changing these rules, treat them as a security boundary.
+
+## Logging
+
+Logs are written by `log/slog` as JSON to stderr. Failures use `Warn` or `Error`.
+
+## Verifying changes
+
+Run all of these before reporting work as done:
+
+```sh
+go vet ./...
+gofmt -l .
+go test ./...
+```
+
+- `llm_mock_test.go` is generated with gomock (`go generate`; see the directive in `agent.go`). Tests drive agents with this mock, so no API keys are needed.
+- For an end-to-end check without an LLM, run a project that has only shell nodes: `echo hi | go run . run --project <dir>`.
+- Runs that call a real LLM need provider credentials. If you cannot run one, say so in your report.
+
+## Working rules
+
+- Keep changes scoped to the request. Do not commit or push unless asked.
+- Stage files explicitly. Do not use `git add -A`, `git add .`, or other bulk adds.
+- More than one agent may share this working tree. Before editing or committing, check `git status` and leave changes you did not make alone.
+- New dependencies need a reason and should come from a well-known source.

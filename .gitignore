@@ -35,3 +35,6 @@ go.work.sum
 
 # Katabira run artifacts
 .katabira/
+
+# Built binary
+/katabira
