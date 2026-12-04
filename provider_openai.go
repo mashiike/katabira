@@ -41,7 +41,7 @@ type openAIProvider struct {
 	client  openai.Client
 }
 
-func newOpenAIProvider(_ context.Context, settings providerSettings) (provider, error) {
+func newOpenAIProvider(_ context.Context, settings renderedSettings) (provider, error) {
 	var s openAISettings
 	if err := settings.Decode(&s); err != nil {
 		return nil, err

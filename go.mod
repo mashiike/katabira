@@ -10,7 +10,9 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/bedrockagentcore v1.61.0
 	github.com/aws/aws-sdk-go-v2/service/sts v1.51.1
 	github.com/coreequip/mermaidascii v0.3.1
+	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/fujiwara/ridge v0.14.0
+	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/mashiike/lambroutines v0.0.2
 	github.com/nikolalohinski/gonja/v2 v2.9.1
 	github.com/openai/openai-go/v3 v3.82.0

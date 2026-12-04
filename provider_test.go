@@ -21,7 +21,7 @@ func providerFromYAML(t *testing.T, name, settings string) (provider, error) {
 	if err := yaml.Unmarshal([]byte(settings), &entry); err != nil {
 		t.Fatal(err)
 	}
-	s, err := newProviderSettings(entry.Content[0])
+	s, err := newRenderedSettings(entry.Content[0])
 	if err != nil {
 		return nil, err
 	}
@@ -35,45 +35,6 @@ func profileFromYAML(t *testing.T, source string) *selectedProfile {
 		t.Fatal(err)
 	}
 	return &selectedProfile{Name: "main", Config: config}
-}
-
-func TestProviderSettingsRenderEnvAndRejectUnknownKeys(t *testing.T) {
-	t.Setenv("KATABIRA_TEST_KEY", "rendered")
-	var entry yaml.Node
-	if err := yaml.Unmarshal([]byte("auth:\n  type: api_key\n  api_key: \"{{ env('KATABIRA_TEST_KEY') }}\"\nlist: [\"{{ env('KATABIRA_TEST_KEY') }}\"]\n"), &entry); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := newProviderSettings(entry.Content[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var known struct {
-		Auth struct {
-			Type   string `yaml:"type"`
-			APIKey string `yaml:"api_key"`
-		} `yaml:"auth"`
-		List []string `yaml:"list"`
-	}
-	if err := settings.Decode(&known); err != nil {
-		t.Fatal(err)
-	}
-	if known.Auth.APIKey != "rendered" || known.List[0] != "rendered" {
-		t.Fatalf("decoded = %+v", known)
-	}
-	var partial struct {
-		Auth struct {
-			Type string `yaml:"type"`
-		} `yaml:"auth"`
-	}
-	if err := settings.Decode(&partial); err == nil || !strings.Contains(err.Error(), "api_key") {
-		t.Fatalf("unknown key error = %v", err)
-	}
-	if err := yaml.Unmarshal([]byte("auth:\n  api_key: \"{{ env('UNSET_KATABIRA_TEST_KEY') }}\"\n"), &entry); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newProviderSettings(entry.Content[0]); err == nil || !strings.Contains(err.Error(), "auth.api_key") || !strings.Contains(err.Error(), "UNSET_KATABIRA_TEST_KEY") {
-		t.Fatalf("missing env error = %v", err)
-	}
 }
 
 func TestProviderRejectsSettingsItDoesNotUse(t *testing.T) {
@@ -122,7 +83,7 @@ func TestBuiltinProfileUsesEnvironment(t *testing.T) {
 
 func TestBuildProvidersBuildsEachProviderOnce(t *testing.T) {
 	builds := 0
-	useProviderRegistry(t, providerRegistration{name: "counted", aliases: []string{"alias"}, sampleEntry: "{}\n", build: func(context.Context, providerSettings) (provider, error) {
+	useProviderRegistry(t, providerRegistration{name: "counted", aliases: []string{"alias"}, sampleEntry: "{}\n", build: func(context.Context, renderedSettings) (provider, error) {
 		builds++
 		return fakeProvider{}, nil
 	}})
@@ -160,35 +121,6 @@ func TestSampleProfilesListsEveryRegisteredProvider(t *testing.T) {
 	}
 }
 
-func TestProviderSettingsKeepUnquotedScalarsAsWritten(t *testing.T) {
-	var entry yaml.Node
-	source := "base: &base\n  profile: 012345678901\nauth:\n  <<: *base\n  organization_id: 123456789012345678901234\n  api_key: 1.10\n  hex: 0x1F\n"
-	if err := yaml.Unmarshal([]byte(source), &entry); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := newProviderSettings(entry.Content[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got struct {
-		Base struct {
-			Profile string `yaml:"profile"`
-		} `yaml:"base"`
-		Auth struct {
-			Profile        string `yaml:"profile"`
-			OrganizationID string `yaml:"organization_id"`
-			APIKey         string `yaml:"api_key"`
-			Hex            string `yaml:"hex"`
-		} `yaml:"auth"`
-	}
-	if err := settings.Decode(&got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Auth.Profile != "012345678901" || got.Auth.OrganizationID != "123456789012345678901234" || got.Auth.APIKey != "1.10" || got.Auth.Hex != "0x1F" {
-		t.Fatalf("decoded = %+v", got.Auth)
-	}
-}
-
 func TestConfiguredProviderRejectsDuplicateAliases(t *testing.T) {
 	profile := profileFromYAML(t, "providers:\n  claude: {}\n  anthropic: {}\n")
 	if _, _, err := profile.configuredProvider("anthropic"); err == nil || !strings.Contains(err.Error(), "duplicate aliases") {
@@ -199,7 +131,7 @@ func TestConfiguredProviderRejectsDuplicateAliases(t *testing.T) {
 func TestPrepareProjectBuildsOnlySelectedSkillProviders(t *testing.T) {
 	useProviderRegistry(t,
 		fakeRegistration("alpha", fakeProvider{}),
-		providerRegistration{name: "beta", sampleEntry: "{}\n", build: func(context.Context, providerSettings) (provider, error) {
+		providerRegistration{name: "beta", sampleEntry: "{}\n", build: func(context.Context, renderedSettings) (provider, error) {
 			return nil, fmt.Errorf("beta has no credentials")
 		}},
 	)

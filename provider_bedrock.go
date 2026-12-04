@@ -43,7 +43,7 @@ type bedrockProvider struct {
 	agentCore agentCoreWebSearcher
 }
 
-func newBedrockProvider(ctx context.Context, settings providerSettings) (provider, error) {
+func newBedrockProvider(ctx context.Context, settings renderedSettings) (provider, error) {
 	var s bedrockSettings
 	if err := settings.Decode(&s); err != nil {
 		return nil, err

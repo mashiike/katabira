@@ -19,7 +19,7 @@ func TestSampleEndpointsBuildTwoModelDAGs(t *testing.T) {
 	if err := initProject(project, strings.NewReader("\n\n\n"), io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"} {
+	for _, name := range []string{"GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "KATABIRA_WEBHOOK_TOKEN"} {
 		t.Setenv(name, "test")
 	}
 	endpoints, err := prepareEndpoints(t.Context(), project, "", "")
@@ -57,6 +57,7 @@ func TestServeStartupFailsWithoutProviderCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("KATABIRA_WEBHOOK_TOKEN", "token")
 	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `provider "gemini"`) {
 		t.Fatalf("startup error = %v", err)
 	}
@@ -64,7 +65,7 @@ func TestServeStartupFailsWithoutProviderCredentials(t *testing.T) {
 
 func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /one\n    methods: [POST, PATCH]\n    tag: one\n    input:\n      - {name: request, type: string}\n  - path: /all\n",
+		"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /one\n    auth: {type: none}\n    methods: [POST, PATCH]\n    tag: one\n    input:\n      - {name: request, type: string}\n  - path: /all\n    auth: {type: none}\n",
 		"nodes/schema.yml": "nodes:\n  - name: a\n    config: {tags: [one]}\n  - name: b\n    config: {tags: [two]}\n",
 		"nodes/a.sh":       "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 		"nodes/b.sh":       "printf '{\"status\":\"success\",\"output\":\"b\"}' > \"$KATABIRA_RESULT_FILE\"\n",
@@ -128,7 +129,7 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 
 func TestEndpointRejectsUnselectedDependencyAtStartup(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    tag: selected\n",
+		"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    auth: {type: none}\n    tag: selected\n",
 		"nodes/schema.yml": "nodes:\n  - name: b\n    config: {tags: [selected]}\n",
 		"nodes/a.sh":       "echo a\n",
 		"nodes/b.sh":       "# {{ ref('a') }}\n",
@@ -140,7 +141,7 @@ func TestEndpointRejectsUnselectedDependencyAtStartup(t *testing.T) {
 
 func TestEndpointRejectsUnknownSelectedNodeAtStartup(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n",
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    auth: {type: none}\n",
 		"nodes/a.sh":   "{% if selected('typo') %}echo nope{% endif %}\n",
 	})
 	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown selected node "typo"`) {
@@ -150,7 +151,7 @@ func TestEndpointRejectsUnknownSelectedNodeAtStartup(t *testing.T) {
 
 func TestEndpointRejectsExecuteOnlyRefAtStartup(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n",
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    auth: {type: none}\n",
 		"nodes/a.sh":   "echo a\n",
 		"nodes/b.sh":   "{% if execute %}# {{ ref('a') }}{% endif %}\n",
 	})
@@ -161,7 +162,7 @@ func TestEndpointRejectsExecuteOnlyRefAtStartup(t *testing.T) {
 
 func TestEndpointRejectsEmptyInputSchema(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    input: []\n",
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    auth: {type: none}\n    input: []\n",
 		"nodes/a.sh":   "echo a\n",
 	})
 	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), "input must list at least one field") {
@@ -189,5 +190,62 @@ func TestRunTagExecutesOnlyTaggedNodes(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(runDir, "nodes", "b")); !os.IsNotExist(err) {
 		t.Fatalf("unselected node b exists: %v", err)
+	}
+}
+
+func TestWebhookAuthenticatesBeforeStartingRuns(t *testing.T) {
+	issuer := newTestIssuer(t)
+	issuer.down.Store(true)
+	t.Setenv("KATABIRA_TEST_TOKEN", "secret-token")
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n" +
+			"  - path: /bearer\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_TEST_TOKEN') }}\"\n" +
+			"  - path: /oidc\n    auth:\n      type: oidc\n      issuer: " + issuer.server.URL + "\n      audience: katabira\n      claims: {sub: x}\n",
+		"nodes/a.sh": "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
+	})
+	endpoints, err := prepareEndpoints(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var work sync.WaitGroup
+	handler := newWebhookHandler(context.Background(), endpoints, nil, &work)
+	request := func(method, path, authorization string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader("hello"))
+		if authorization != "" {
+			r.Header.Set("Authorization", authorization)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	runs := func() int {
+		entries, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	if got := request(http.MethodPost, "/bearer", ""); got.Code != http.StatusUnauthorized || got.Header().Get("WWW-Authenticate") != `Bearer realm="katabira"` {
+		t.Fatalf("no token: %d %v", got.Code, got.Header())
+	}
+	if got := request(http.MethodPost, "/bearer", "Bearer wrong"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token: %d", got.Code)
+	}
+	if got := request(http.MethodOptions, "/bearer", ""); got.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS: %d", got.Code)
+	}
+	if got := request(http.MethodPost, "/oidc", "Bearer token"); got.Code != http.StatusServiceUnavailable || got.Header().Get("Retry-After") != "30" {
+		t.Fatalf("issuer down: %d %v", got.Code, got.Header())
+	}
+	if n := runs(); n != 0 {
+		t.Fatalf("rejected requests created %d runs", n)
+	}
+	if got := request(http.MethodPost, "/bearer", "Bearer secret-token"); got.Code != http.StatusAccepted {
+		t.Fatalf("valid token: %d %s", got.Code, got.Body.String())
+	}
+	work.Wait()
+	if n := runs(); n != 1 {
+		t.Fatalf("runs = %d, want 1", n)
 	}
 }

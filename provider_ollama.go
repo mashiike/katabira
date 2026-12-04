@@ -29,7 +29,7 @@ type ollamaProvider struct {
 	baseURL string
 }
 
-func newOllamaProvider(_ context.Context, settings providerSettings) (provider, error) {
+func newOllamaProvider(_ context.Context, settings renderedSettings) (provider, error) {
 	var s ollamaSettings
 	if err := settings.Decode(&s); err != nil {
 		return nil, err

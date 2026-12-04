@@ -37,7 +37,7 @@ type geminiProvider struct {
 	client *genai.Client
 }
 
-func newGeminiProvider(ctx context.Context, settings providerSettings) (provider, error) {
+func newGeminiProvider(ctx context.Context, settings renderedSettings) (provider, error) {
 	var s geminiSettings
 	if err := settings.Decode(&s); err != nil {
 		return nil, err

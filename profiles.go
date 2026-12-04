@@ -148,7 +148,7 @@ func (p *selectedProfile) buildProviders(ctx context.Context, names []string) er
 		if p.builtProviders[canonical] != nil {
 			continue
 		}
-		settings, err := newProviderSettings(entry)
+		settings, err := newRenderedSettings(entry)
 		if err != nil {
 			return fmt.Errorf("profile %q provider %q: %w", p.Name, canonical, err)
 		}

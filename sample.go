@@ -70,7 +70,7 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 		scalars = append(scalars, strings.TrimSpace(string(data)))
 	}
 	files := sampleFiles()
-	files["katabira.yml"] = fmt.Sprintf("config-version: %s\nname: %s\nprofile: main\nnodes:\n  +provider: %s\n  +model: %s\nendpoints:\n  - path: /compare/gemini-claude\n    methods: [POST]\n    tag: gemini-claude\n  - path: /compare/gemini-gpt\n    methods: [POST]\n    tag: gemini-gpt\n  - path: /compare/claude-gpt\n    methods: [POST]\n    tag: claude-gpt\n", append([]any{supportedConfigVersion}, scalars...)...)
+	files["katabira.yml"] = fmt.Sprintf("config-version: %s\nname: %s\nprofile: main\nnodes:\n  +provider: %s\n  +model: %s\nendpoints:\n  - path: /compare/gemini-claude\n    methods: [POST]\n    tag: gemini-claude\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n  - path: /compare/gemini-gpt\n    methods: [POST]\n    tag: gemini-gpt\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n  - path: /compare/claude-gpt\n    methods: [POST]\n    tag: claude-gpt\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n", append([]any{supportedConfigVersion}, scalars...)...)
 	files["profiles.yml"] = sampleProfiles()
 	files[".gitignore"] = ".katabira/\n"
 	for rel, content := range files {

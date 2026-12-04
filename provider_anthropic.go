@@ -49,7 +49,7 @@ type anthropicProvider struct {
 	wif     *claudeWIFTokens
 }
 
-func newAnthropicProvider(_ context.Context, settings providerSettings) (provider, error) {
+func newAnthropicProvider(_ context.Context, settings renderedSettings) (provider, error) {
 	var s anthropicSettings
 	if err := settings.Decode(&s); err != nil {
 		return nil, err

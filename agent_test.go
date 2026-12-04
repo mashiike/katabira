@@ -40,7 +40,7 @@ func useProviderRegistry(t *testing.T, registrations ...providerRegistration) {
 }
 
 func fakeRegistration(name string, p provider) providerRegistration {
-	return providerRegistration{name: name, sampleEntry: "{}\n", build: func(context.Context, providerSettings) (provider, error) { return p, nil }}
+	return providerRegistration{name: name, sampleEntry: "{}\n", build: func(context.Context, renderedSettings) (provider, error) { return p, nil }}
 }
 
 // withScriptedModel makes the gemini provider return a mock model that answers with

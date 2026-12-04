@@ -8,9 +8,18 @@ endpoints:
   - path: /compare/gemini-claude
     methods: [POST]
     tag: gemini-claude
+    auth:
+      type: bearer
+      token: "{{ env('KATABIRA_WEBHOOK_TOKEN') }}"
   - path: /compare/gemini-gpt
     methods: [POST]
     tag: gemini-gpt
+    auth:
+      type: bearer
+      token: "{{ env('KATABIRA_WEBHOOK_TOKEN') }}"
   - path: /compare/claude-gpt
     methods: [POST]
     tag: claude-gpt
+    auth:
+      type: bearer
+      token: "{{ env('KATABIRA_WEBHOOK_TOKEN') }}"

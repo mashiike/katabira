@@ -19,7 +19,7 @@ Nodes depend on each other through `{{ ref('id') }}` in their templates. Each ru
   - `config-version: v0` is required.
   - `name` and `profile` are top-level keys.
   - `nodes:` is a tree. Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`) set config. Other keys name the next directory or node under `nodes/`. An unknown `+` key is an error, and a path that matches no node logs a warning.
-  - `endpoints:` lists webhook paths, optional `methods`, an optional `tag`, and an optional structured `input` schema. Missing `tag` selects all nodes; missing `input` accepts a free-form body.
+  - `endpoints:` lists webhook paths, optional `methods`, an optional `tag`, an optional structured `input` schema, and a required `auth`. Missing `tag` selects all nodes; missing `input` accepts a free-form body.
   - `permissions.deny` holds project-wide deny rules.
 - `profiles.yml`: `profiles.<name>.default` (provider and model) and `providers` (auth). Profile values may use `env()` only.
 - `nodes/**/*.yml` (schema files): a list of `nodes:` entries with `name`, an optional `config:` (keys without `+`), and an optional `output:`.
@@ -33,10 +33,19 @@ Nodes depend on each other through `{{ ref('id') }}` in their templates. Each ru
 An LLM service is a `provider` (`provider.go`). Its only required method is `Model`, which returns ADK's `model.LLM`. A provider that can search or read the web also implements `webSearcher` or `webFetcher`; without `webFetcher`, WebFetch uses the generic `fetchWeb`.
 
 - Each provider lives in its own `provider_<name>.go` and is listed in `providerRegistry` with its name, aliases, default `profiles.yml` entry, and build function. Adding a provider means adding that file and one registry line.
-- A provider reads only its own `profiles.yml` entry. katabira renders every `env()` in the entry first and passes it as `providerSettings`; `Decode` rejects keys that the provider's settings type does not have.
+- A provider reads only its own `profiles.yml` entry. katabira renders every `env()` in the entry first and passes it as `renderedSettings`; `Decode` rejects keys that the provider's settings type does not have.
 - When a project has no `profiles.yml`, the built-in profile configures every registered provider with its defaults. `katabira init` writes the same defaults.
 - `prepareProject` builds the providers used by the selected Skill nodes before any node runs, so a bad credential stops the run (or `serve` startup) early. One provider is shared by every node of a run and, under `serve`, by every request to the same endpoint, so it must be safe for concurrent use.
 - Keep what crosses the `provider` boundary serializable (model names, `model.LLMRequest`/`LLMResponse`, query strings, `webResult`) so that a provider can later run as an external plugin.
+
+## Endpoint authentication
+
+Each endpoint's `auth` builds an `endpointAuthenticator` (`auth.go`) through `authRegistry`: `none`, `bearer`, `basic`, and `oidc`, one file each (`auth_<type>.go`). A missing `auth` is a startup error, so leaving an endpoint open needs an explicit `type: none`.
+
+- `auth` values except `type` are rendered with `env()` at startup through the same `renderedSettings` that providers use, and unknown keys are errors. `type` is read as written so that an environment variable cannot turn an endpoint into `none`.
+- The handler authenticates after the path and method checks and before reading the body. Failures return `401` with the authenticator's `WWW-Authenticate` challenge and are logged as `Warn`; errors wrapping `errAuthUnavailable` return `503`.
+- Secrets are compared with `secretsEqual` (constant time, including length).
+- `oidc` uses `github.com/coreos/go-oidc/v3` with a 10 second HTTP timeout. `claims` must include one claim other than `iss`, `aud`, `exp`, `iat`, and `nbf`; values are compared as strings. The issuer is discovered on the first request without holding a lock over the network call: requests during discovery, and for 30 seconds after a failed discovery, get `503` with `Retry-After`. A failure to fetch keys after discovery is a verification failure (`401`).
 
 ## Node config precedence
 

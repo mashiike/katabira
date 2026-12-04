@@ -12,11 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/fujiwara/ridge"
 	"github.com/mashiike/lambroutines"
+	"gopkg.in/yaml.v3"
 )
 
 type endpointConfig struct {
@@ -24,12 +26,14 @@ type endpointConfig struct {
 	Methods []string       `yaml:"methods"`
 	Tag     string         `yaml:"tag"`
 	Input   *[]outputField `yaml:"input"`
+	Auth    yaml.Node      `yaml:"auth"`
 }
 
 type preparedEndpoint struct {
-	config      endpointConfig
-	plan        *preparedProject
-	inputSchema string
+	config        endpointConfig
+	plan          *preparedProject
+	inputSchema   string
+	authenticator endpointAuthenticator
 }
 
 func runDirectory(project, id string) string {
@@ -89,6 +93,10 @@ func prepareEndpoints(ctx context.Context, project, profilesPath, profileName st
 			}
 			methodSeen[method] = true
 		}
+		authenticator, err := newEndpointAuthenticator(&ep.Auth)
+		if err != nil {
+			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
+		}
 		var schema string
 		if ep.Input != nil {
 			schema, err = fieldJSONSchema(*ep.Input, "input")
@@ -103,7 +111,7 @@ func prepareEndpoints(ctx context.Context, project, profilesPath, profileName st
 		if err := validateExecutableRefs(plan); err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
-		endpoints = append(endpoints, preparedEndpoint{ep, plan, schema})
+		endpoints = append(endpoints, preparedEndpoint{config: ep, plan: plan, inputSchema: schema, authenticator: authenticator})
 	}
 	return endpoints, nil
 }
@@ -178,6 +186,17 @@ func newWebhookHandler(serverCtx context.Context, endpoints []preparedEndpoint, 
 		}
 		if !slices.Contains(ep.config.Methods, r.Method) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := ep.authenticator.Authenticate(r); err != nil {
+			slog.Warn("webhook authentication failed", "path", ep.config.Path, "error", err)
+			if errors.Is(err, errAuthUnavailable) {
+				w.Header().Set("Retry-After", strconv.Itoa(int(oidcDiscoveryRetry.Seconds())))
+				http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", ep.authenticator.Challenge())
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
