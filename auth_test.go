@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -288,5 +289,27 @@ func TestOIDCAuthDoesNotQueueRequestsBehindDiscovery(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("issuer was contacted %d times, want 1", n)
+	}
+}
+
+func TestOIDCDiscoveryIgnoresCanceledRequest(t *testing.T) {
+	issuer := newTestIssuer(t)
+	auth, err := authenticatorFromYAML(t, "type: oidc\nissuer: "+issuer.server.URL+"\naudience: katabira\nclaims: {repository: mashiike/katabira}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled := requestWithAuthorization("Bearer x")
+	ctx, cancel := context.WithCancel(canceled.Context())
+	cancel()
+	if err := auth.Authenticate(canceled.WithContext(ctx)); errors.Is(err, errAuthUnavailable) {
+		t.Fatalf("canceled request made discovery fail: %v", err)
+	}
+	token := issuer.token(t, map[string]any{
+		"iss": issuer.server.URL, "aud": "katabira", "sub": "s",
+		"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
+		"repository": "mashiike/katabira",
+	})
+	if err := auth.Authenticate(requestWithAuthorization("Bearer " + token)); err != nil {
+		t.Fatalf("request after a canceled one: %v", err)
 	}
 }

@@ -39,7 +39,8 @@ type oidcAuthSettings struct {
 // equal string. The issuer is discovered on the first request and the result
 // is reused. Requests that arrive while discovery runs, or within
 // oidcDiscoveryRetry after it failed, are answered as unavailable without
-// waiting or contacting the issuer.
+// waiting or contacting the issuer. Discovery ignores the cancellation of the
+// request that started it, so a client that disconnects cannot make it fail.
 type oidcAuth struct {
 	issuer   string
 	audience string
@@ -84,7 +85,7 @@ func (a *oidcAuth) idTokenVerifier(ctx context.Context) (*oidc.IDTokenVerifier, 
 	a.discovering = true
 	a.mu.Unlock()
 
-	ctx = oidc.ClientContext(ctx, &http.Client{Timeout: oidcHTTPTimeout})
+	ctx = oidc.ClientContext(context.WithoutCancel(ctx), &http.Client{Timeout: oidcHTTPTimeout})
 	provider, err := oidc.NewProvider(ctx, a.issuer)
 
 	a.mu.Lock()
