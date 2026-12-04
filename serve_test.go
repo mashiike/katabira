@@ -22,19 +22,19 @@ func TestSampleEndpointsBuildTwoModelDAGs(t *testing.T) {
 	for _, name := range []string{"GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "KATABIRA_WEBHOOK_TOKEN"} {
 		t.Setenv(name, "test")
 	}
-	endpoints, err := prepareEndpoints(t.Context(), project, "", "")
+	server, err := prepareServer(t.Context(), project, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(endpoints) != 3 {
-		t.Fatalf("endpoints = %d", len(endpoints))
+	if len(server.endpoints) != 3 || server.maxConcurrentRuns != 10 {
+		t.Fatalf("endpoints = %d, max concurrent runs = %d", len(server.endpoints), server.maxConcurrentRuns)
 	}
 	want := map[string][]string{
 		"gemini-claude": {"claude", "gemini"},
 		"gemini-gpt":    {"gemini", "gpt"},
 		"claude-gpt":    {"claude", "gpt"},
 	}
-	for _, ep := range endpoints {
+	for _, ep := range server.endpoints {
 		if len(ep.plan.nodes) != 6 {
 			t.Errorf("%s: %d nodes", ep.config.Tag, len(ep.plan.nodes))
 		}
@@ -58,7 +58,7 @@ func TestServeStartupFailsWithoutProviderCredentials(t *testing.T) {
 	}
 	t.Setenv("GOOGLE_API_KEY", "")
 	t.Setenv("KATABIRA_WEBHOOK_TOKEN", "token")
-	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `provider "gemini"`) {
+	if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `provider "gemini"`) {
 		t.Fatalf("startup error = %v", err)
 	}
 }
@@ -70,12 +70,12 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 		"nodes/a.sh":       "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 		"nodes/b.sh":       "printf '{\"status\":\"success\",\"output\":\"b\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 	})
-	endpoints, err := prepareEndpoints(t.Context(), project, "", "")
+	server, err := prepareServer(t.Context(), project, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), endpoints, nil, &work)
+	handler := newWebhookHandler(context.Background(), server, nil, &work)
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -134,7 +134,7 @@ func TestEndpointRejectsUnselectedDependencyAtStartup(t *testing.T) {
 		"nodes/a.sh":       "echo a\n",
 		"nodes/b.sh":       "# {{ ref('a') }}\n",
 	})
-	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown ref "a"`) {
+	if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown ref "a"`) {
 		t.Fatalf("prepare error = %v", err)
 	}
 }
@@ -144,7 +144,7 @@ func TestEndpointRejectsUnknownSelectedNodeAtStartup(t *testing.T) {
 		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    auth: {type: none}\n",
 		"nodes/a.sh":   "{% if selected('typo') %}echo nope{% endif %}\n",
 	})
-	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown selected node "typo"`) {
+	if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `unknown selected node "typo"`) {
 		t.Fatalf("prepare error = %v", err)
 	}
 }
@@ -155,7 +155,7 @@ func TestEndpointRejectsExecuteOnlyRefAtStartup(t *testing.T) {
 		"nodes/a.sh":   "echo a\n",
 		"nodes/b.sh":   "{% if execute %}# {{ ref('a') }}{% endif %}\n",
 	})
-	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `was not declared during preparation`) {
+	if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), `was not declared during preparation`) {
 		t.Fatalf("prepare error = %v", err)
 	}
 }
@@ -165,7 +165,7 @@ func TestEndpointRejectsEmptyInputSchema(t *testing.T) {
 		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /broken\n    auth: {type: none}\n    input: []\n",
 		"nodes/a.sh":   "echo a\n",
 	})
-	if _, err := prepareEndpoints(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), "input must list at least one field") {
+	if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), "input must list at least one field") {
 		t.Fatalf("prepare error = %v", err)
 	}
 }
@@ -203,12 +203,12 @@ func TestWebhookAuthenticatesBeforeStartingRuns(t *testing.T) {
 			"  - path: /oidc\n    auth:\n      type: oidc\n      issuer: " + issuer.server.URL + "\n      audience: katabira\n      claims: {sub: x}\n",
 		"nodes/a.sh": "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 	})
-	endpoints, err := prepareEndpoints(t.Context(), project, "", "")
+	server, err := prepareServer(t.Context(), project, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), endpoints, nil, &work)
+	handler := newWebhookHandler(context.Background(), server, nil, &work)
 	request := func(method, path, authorization string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader("hello"))
@@ -247,5 +247,101 @@ func TestWebhookAuthenticatesBeforeStartingRuns(t *testing.T) {
 	work.Wait()
 	if n := runs(); n != 1 {
 		t.Fatalf("runs = %d, want 1", n)
+	}
+}
+
+func TestServeLimitsConcurrentRuns(t *testing.T) {
+	release := filepath.Join(t.TempDir(), "release")
+	t.Setenv("KATABIRA_TEST_RELEASE", release)
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nserve:\n  max-concurrent-runs: 2\nendpoints:\n  - path: /hook\n    auth: {type: none}\n  - path: /typed\n    auth: {type: none}\n    input:\n      - {name: request, type: string}\n  - path: /secure\n    auth: {type: bearer, token: t0k}\n",
+		"nodes/a.sh":   "while [ ! -f \"$KATABIRA_TEST_RELEASE\" ]; do sleep 0.05; done\nprintf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
+	})
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.maxConcurrentRuns != 2 {
+		t.Fatalf("max concurrent runs = %d", server.maxConcurrentRuns)
+	}
+	var work sync.WaitGroup
+	handler := newWebhookHandler(context.Background(), server, nil, &work)
+	t.Cleanup(func() {
+		if err := os.WriteFile(release, nil, 0600); err != nil {
+			t.Error(err)
+		}
+		work.Wait()
+	})
+	post := func() *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
+		return w
+	}
+	runs := func() int {
+		entries, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	t.Setenv("KATABIRA_RUNS_DIR", filepath.Join(release, "runs"))
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := post(); got.Code != http.StatusInternalServerError {
+		t.Fatalf("POST with an unwritable runs directory: %d %s", got.Code, got.Body.String())
+	}
+	if err := os.Remove(release); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KATABIRA_RUNS_DIR", "")
+	for i := range 2 {
+		if got := post(); got.Code != http.StatusAccepted {
+			t.Fatalf("POST %d: %d %s", i+1, got.Code, got.Body.String())
+		}
+	}
+	if got := post(); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("third POST while two run: %d %s", got.Code, got.Body.String())
+	}
+	send := func(path, body, authorization string) int {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		if authorization != "" {
+			r.Header.Set("Authorization", authorization)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := send("/typed", "not json", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("other endpoint with an invalid body while full: %d, want 429 before reading the body", code)
+	}
+	if code := send("/secure", "go", ""); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated request while full: %d, want 401", code)
+	}
+	if code := send("/secure", "go", "Bearer t0k"); code != http.StatusTooManyRequests {
+		t.Fatalf("authenticated request to another endpoint while full: %d, want 429", code)
+	}
+	if n := runs(); n != 2 {
+		t.Fatalf("runs = %d, want 2 (the rejected request must not create a run)", n)
+	}
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	work.Wait()
+	if got := post(); got.Code != http.StatusAccepted {
+		t.Fatalf("POST after the first run finished: %d %s", got.Code, got.Body.String())
+	}
+	work.Wait()
+}
+
+func TestServeRejectsInvalidConcurrencyLimit(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nserve:\n  max-concurrent-runs: 0\nendpoints:\n  - path: /hook\n    auth: {type: none}\n",
+		"nodes/a.sh":   "true\n",
+	})
+	if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), "max-concurrent-runs must be at least 1") {
+		t.Fatalf("err = %v", err)
 	}
 }

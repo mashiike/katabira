@@ -31,7 +31,10 @@ type projectConfig struct {
 	Profile       string           `yaml:"profile"`
 	Nodes         nodeConfigTree   `yaml:"nodes"`
 	Endpoints     []endpointConfig `yaml:"endpoints"`
-	Permissions   struct {
+	Serve         struct {
+		MaxConcurrentRuns *int `yaml:"max-concurrent-runs"`
+	} `yaml:"serve"`
+	Permissions struct {
 		Deny []string `yaml:"deny"`
 	} `yaml:"permissions"`
 

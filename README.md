@@ -41,6 +41,13 @@ endpoints:
 
 `methods` defaults to `[POST]`; supported methods are GET, POST, PUT, PATCH, and DELETE. OPTIONS responds automatically. Omit `tag` to run every node. Omit `input` to accept an unvalidated request body. When `input` is present, the body must be a JSON object satisfying the same field schema used by node `output`. All endpoint DAGs are validated before the server starts.
 
+A `serve` process runs at most 10 workflows at once. Set `serve.max-concurrent-runs` in `katabira.yml` to change the limit; requests beyond it receive `429 Too Many Requests` and no run is created. On AWS Lambda each execution environment takes the next request only after its runs finish, so limit total concurrency with the function's reserved concurrency instead:
+
+```yaml
+serve:
+  max-concurrent-runs: 4
+```
+
 Every endpoint must declare `auth`. Values may use `env()`. Requests that fail authentication receive `401` before the body is read; OPTIONS is not authenticated.
 
 | `type` | Settings | Request |

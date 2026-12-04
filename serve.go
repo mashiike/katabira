@@ -29,6 +29,19 @@ type endpointConfig struct {
 	Auth    yaml.Node      `yaml:"auth"`
 }
 
+// defaultMaxConcurrentRuns is how many webhook runs serve executes at once when
+// katabira.yml does not set serve.max-concurrent-runs. The limit is per serve
+// process. Requests beyond it are rejected with 429 rather than queued, so
+// that a Lambda execution environment is not kept alive by waiting runs.
+const defaultMaxConcurrentRuns = 10
+
+// preparedServer is everything serve needs to answer requests: the validated
+// endpoints and how many of their runs may execute at once.
+type preparedServer struct {
+	endpoints         []preparedEndpoint
+	maxConcurrentRuns int
+}
+
 type preparedEndpoint struct {
 	config        endpointConfig
 	plan          *preparedProject
@@ -50,7 +63,7 @@ func runDirectory(project, id string) string {
 	return filepath.Join(root, id)
 }
 
-func prepareEndpoints(ctx context.Context, project, profilesPath, profileName string) ([]preparedEndpoint, error) {
+func prepareServer(ctx context.Context, project, profilesPath, profileName string) (*preparedServer, error) {
 	project, err := filepath.Abs(project)
 	if err != nil {
 		return nil, err
@@ -69,6 +82,13 @@ func prepareEndpoints(ctx context.Context, project, profilesPath, profileName st
 	}
 	if len(cfg.Endpoints) == 0 {
 		return nil, fmt.Errorf("katabira.yml has no endpoints")
+	}
+	maxConcurrentRuns := defaultMaxConcurrentRuns
+	if limit := cfg.Serve.MaxConcurrentRuns; limit != nil {
+		if *limit < 1 {
+			return nil, fmt.Errorf("serve.max-concurrent-runs must be at least 1")
+		}
+		maxConcurrentRuns = *limit
 	}
 	seen := map[string]bool{}
 	var endpoints []preparedEndpoint
@@ -113,7 +133,7 @@ func prepareEndpoints(ctx context.Context, project, profilesPath, profileName st
 		}
 		endpoints = append(endpoints, preparedEndpoint{config: ep, plan: plan, inputSchema: schema, authenticator: authenticator})
 	}
-	return endpoints, nil
+	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns}, nil
 }
 
 func validateExecutableRefs(plan *preparedProject) error {
@@ -144,7 +164,7 @@ func validateExecutableRefs(plan *preparedProject) error {
 }
 
 func serveProject(ctx context.Context, project, profilesPath, profileName, address string) error {
-	endpoints, err := prepareEndpoints(ctx, project, profilesPath, profileName)
+	server, err := prepareServer(ctx, project, profilesPath, profileName)
 	if err != nil {
 		return err
 	}
@@ -156,15 +176,19 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 		}
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(ctx, endpoints, extension, &work)
+	handler := newWebhookHandler(ctx, server, extension, &work)
 	ridge.RunWithContext(ctx, address, "/", handler)
 	work.Wait()
 	return nil
 }
 
-func newWebhookHandler(serverCtx context.Context, endpoints []preparedEndpoint, extension *lambroutines.Extension, work *sync.WaitGroup) http.Handler {
+// newWebhookHandler answers webhook requests and starts each accepted run in
+// the background. At most server.maxConcurrentRuns runs execute at once;
+// requests beyond that get 429 before the body is read and a run is created.
+func newWebhookHandler(serverCtx context.Context, server *preparedServer, extension *lambroutines.Extension, work *sync.WaitGroup) http.Handler {
+	slots := make(chan struct{}, server.maxConcurrentRuns)
 	byPath := map[string]preparedEndpoint{}
-	for _, ep := range endpoints {
+	for _, ep := range server.endpoints {
 		byPath[ep.config.Path] = ep
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +223,19 @@ func newWebhookHandler(serverCtx context.Context, endpoints []preparedEndpoint, 
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			slog.Warn("webhook rejected: too many concurrent runs", "path", ep.config.Path, "max_concurrent_runs", server.maxConcurrentRuns)
+			http.Error(w, "too many concurrent runs", http.StatusTooManyRequests)
+			return
+		}
+		slotHandedToRun := false
+		defer func() {
+			if !slotHandedToRun {
+				<-slots
+			}
+		}()
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
@@ -237,6 +274,7 @@ func newWebhookHandler(serverCtx context.Context, endpoints []preparedEndpoint, 
 			return
 		}
 		run := func(runCtx context.Context) error {
+			defer func() { <-slots }()
 			var output bytes.Buffer
 			err := executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), &output, "", id, true)
 			status := "success"
@@ -253,6 +291,7 @@ func newWebhookHandler(serverCtx context.Context, endpoints []preparedEndpoint, 
 			}
 			return err
 		}
+		slotHandedToRun = true
 		if scope != nil {
 			scope.Go(run)
 		} else {
