@@ -46,7 +46,10 @@ A `serve` process runs at most 10 workflows at once. Set `serve.max-concurrent-r
 ```yaml
 serve:
   max-concurrent-runs: 4
+  read-timeout: 30s   # time allowed to read a whole request, including its body
 ```
+
+Request headers must arrive within 10 seconds, and the whole request within `serve.read-timeout` (default `30s`); slower requests are dropped.
 
 Every endpoint must declare `auth`. Values may use `env()`. Requests that fail authentication receive `401` before the body is read; OPTIONS is not authenticated.
 

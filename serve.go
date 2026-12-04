@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fujiwara/ridge"
 	"github.com/mashiike/lambroutines"
@@ -35,11 +37,22 @@ type endpointConfig struct {
 // that a Lambda execution environment is not kept alive by waiting runs.
 const defaultMaxConcurrentRuns = 10
 
+// defaultReadTimeout is how long serve waits to read a whole request,
+// including its body, when katabira.yml does not set serve.read-timeout.
+const defaultReadTimeout = 30 * time.Second
+
+// readHeaderTimeout is how long serve waits for request headers. It is not
+// configurable: without it, clients that never finish their headers hold
+// connections forever, whatever the deployment's policy.
+const readHeaderTimeout = 10 * time.Second
+
 // preparedServer is everything serve needs to answer requests: the validated
-// endpoints and how many of their runs may execute at once.
+// endpoints, how many of their runs may execute at once, and how long a
+// request may take to arrive.
 type preparedServer struct {
 	endpoints         []preparedEndpoint
 	maxConcurrentRuns int
+	readTimeout       time.Duration
 }
 
 type preparedEndpoint struct {
@@ -90,6 +103,13 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 		}
 		maxConcurrentRuns = *limit
 	}
+	readTimeout := defaultReadTimeout
+	if timeout := cfg.Serve.ReadTimeout; timeout != nil {
+		if *timeout <= 0 {
+			return nil, fmt.Errorf("serve.read-timeout must be positive")
+		}
+		readTimeout = *timeout
+	}
 	seen := map[string]bool{}
 	var endpoints []preparedEndpoint
 	for _, ep := range cfg.Endpoints {
@@ -133,7 +153,7 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 		}
 		endpoints = append(endpoints, preparedEndpoint{config: ep, plan: plan, inputSchema: schema, authenticator: authenticator})
 	}
-	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns}, nil
+	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns, readTimeout: readTimeout}, nil
 }
 
 func validateExecutableRefs(plan *preparedProject) error {
@@ -177,9 +197,44 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 	}
 	var work sync.WaitGroup
 	handler := newWebhookHandler(ctx, server, extension, &work)
-	ridge.RunWithContext(ctx, address, "/", handler)
+	if extension != nil {
+		ridge.RunWithContext(ctx, address, "/", handler)
+	} else if err := listenAndServe(ctx, address, handler, server.readTimeout); err != nil {
+		return err
+	}
 	work.Wait()
 	return nil
+}
+
+// listenAndServe serves handler on address until ctx is canceled. Unlike
+// ridge's local server, it limits how long headers and whole requests may
+// take to arrive. On Lambda, ridge receives each request as one event, so
+// these limits are not needed there.
+func listenAndServe(ctx context.Context, address string, handler http.Handler, readTimeout time.Duration) error {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", address, err)
+	}
+	return serveListener(ctx, listener, handler, readTimeout)
+}
+
+func serveListener(ctx context.Context, listener net.Listener, handler http.Handler, readTimeout time.Duration) error {
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+	}
+	shutdownDone := make(chan error, 1)
+	go func() {
+		<-ctx.Done()
+		slog.Info("shutting down local httpd", "address", listener.Addr().String())
+		shutdownDone <- srv.Shutdown(context.WithoutCancel(ctx))
+	}()
+	slog.Info("starting up with local httpd", "address", listener.Addr().String())
+	if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve %s: %w", listener.Addr(), err)
+	}
+	return <-shutdownDone
 }
 
 // newWebhookHandler answers webhook requests and starts each accepted run in

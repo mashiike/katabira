@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSampleEndpointsBuildTwoModelDAGs(t *testing.T) {
@@ -346,5 +348,84 @@ func TestServeRejectsInvalidConcurrencyLimit(t *testing.T) {
 	})
 	if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), "max-concurrent-runs must be at least 1") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestServeReadTimeoutSettings(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		serve   string
+		want    time.Duration
+		wantErr string
+	}{
+		{"省略時は 30 秒", "", 30 * time.Second, ""},
+		{"指定した値", "serve:\n  read-timeout: 5s\n", 5 * time.Second, ""},
+		{"0 は不可", "serve:\n  read-timeout: 0s\n", 0, "serve.read-timeout must be positive"},
+		{"時間でない値は不可", "serve:\n  read-timeout: soon\n", 0, "into time.Duration"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			project := writeProject(t, map[string]string{
+				"katabira.yml": "config-version: v0\nname: test\n" + tt.serve + "endpoints:\n  - path: /hook\n    auth: {type: none}\n",
+				"nodes/a.sh":   "true\n",
+			})
+			server, err := prepareServer(t.Context(), project, "", "")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if server.readTimeout != tt.want {
+				t.Fatalf("read timeout = %v, want %v", server.readTimeout, tt.want)
+			}
+		})
+	}
+}
+
+func TestServeListenerDropsSlowRequests(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.ReadAll(r.Body); err != nil {
+			http.Error(w, "slow body", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	go func() { done <- serveListener(ctx, listener, handler, 200*time.Millisecond) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "POST /hook HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\npartial"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	response, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("connection was not closed by the server: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("slow request held the connection for %v", elapsed)
+	}
+	if strings.HasPrefix(string(response), "HTTP/1.1 202") {
+		t.Fatalf("slow request was accepted: %q", response)
 	}
 }

@@ -32,7 +32,8 @@ type projectConfig struct {
 	Nodes         nodeConfigTree   `yaml:"nodes"`
 	Endpoints     []endpointConfig `yaml:"endpoints"`
 	Serve         struct {
-		MaxConcurrentRuns *int `yaml:"max-concurrent-runs"`
+		MaxConcurrentRuns *int           `yaml:"max-concurrent-runs"`
+		ReadTimeout       *time.Duration `yaml:"read-timeout"`
 	} `yaml:"serve"`
 	Permissions struct {
 		Deny []string `yaml:"deny"`

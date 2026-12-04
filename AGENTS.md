@@ -20,6 +20,7 @@ Nodes depend on each other through `{{ ref('id') }}` in their templates. Each ru
   - `name` and `profile` are top-level keys.
   - `nodes:` is a tree. Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`) set config. Other keys name the next directory or node under `nodes/`. An unknown `+` key is an error, and a path that matches no node logs a warning.
   - `endpoints:` lists webhook paths, optional `methods`, an optional `tag`, an optional structured `input` schema, and a required `auth`. Missing `tag` selects all nodes; missing `input` accepts a free-form body.
+  - `serve.read-timeout` (default `30s`) limits how long `serve` waits to read a whole request, including its body. Header reads are always limited to 10 seconds. Both apply to the local HTTP server; on Lambda each request arrives as one event.
   - `serve.max-concurrent-runs` (default 10) limits how many webhook runs one `serve` process executes at once. A request beyond the limit gets `429` after authentication and input validation, and no run is created; a slot is taken only after the body is read so that a slow client cannot hold one; runs are not queued, so a Lambda execution environment is not kept alive by waiting work. On Lambda, lambroutines takes the next invoke only after in-flight runs finish, so this limit does not cap total concurrency there.
   - `permissions.deny` holds project-wide deny rules.
 - `profiles.yml`: `profiles.<name>.default` (provider and model) and `providers` (auth). Profile values may use `env()` only.
@@ -103,9 +104,15 @@ go test ./...
 - For an end-to-end check without an LLM, run a project that has only shell nodes: `echo hi | go run . run --project <dir>`.
 - Runs that call a real LLM need provider credentials. If you cannot run one, say so in your report.
 
+## Security review findings
+
+- If a finding can break katabira itself regardless of how it is configured, fix it in the code.
+- If the right answer depends on the user's own policy, make it a setting with a safe default.
+
 ## Working rules
 
 - Keep changes scoped to the request. Do not commit or push unless asked.
 - Stage files explicitly. Do not use `git add -A`, `git add .`, or other bulk adds.
 - More than one agent may share this working tree. Before editing or committing, check `git status` and leave changes you did not make alone.
 - New dependencies need a reason and should come from a well-known source.
+- katabira is open source: write commit messages and pull request titles and descriptions in English.
