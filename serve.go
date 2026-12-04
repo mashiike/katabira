@@ -184,7 +184,9 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 
 // newWebhookHandler answers webhook requests and starts each accepted run in
 // the background. At most server.maxConcurrentRuns runs execute at once;
-// requests beyond that get 429 before the body is read and a run is created.
+// requests beyond that get 429 before a run is created. A slot is taken only
+// after the body is read and validated, so a client that sends its body
+// slowly cannot hold a slot without starting a run.
 func newWebhookHandler(serverCtx context.Context, server *preparedServer, extension *lambroutines.Extension, work *sync.WaitGroup) http.Handler {
 	slots := make(chan struct{}, server.maxConcurrentRuns)
 	byPath := map[string]preparedEndpoint{}
@@ -223,19 +225,6 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			slog.Warn("webhook rejected: too many concurrent runs", "path", ep.config.Path, "max_concurrent_runs", server.maxConcurrentRuns)
-			http.Error(w, "too many concurrent runs", http.StatusTooManyRequests)
-			return
-		}
-		slotHandedToRun := false
-		defer func() {
-			if !slotHandedToRun {
-				<-slots
-			}
-		}()
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
@@ -255,6 +244,19 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 				return
 			}
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			slog.Warn("webhook rejected: too many concurrent runs", "path", ep.config.Path, "max_concurrent_runs", server.maxConcurrentRuns)
+			http.Error(w, "too many concurrent runs", http.StatusTooManyRequests)
+			return
+		}
+		slotHandedToRun := false
+		defer func() {
+			if !slotHandedToRun {
+				<-slots
+			}
+		}()
 		id, err := newRunID()
 		if err != nil {
 			http.Error(w, "cannot create run", http.StatusInternalServerError)

@@ -314,8 +314,11 @@ func TestServeLimitsConcurrentRuns(t *testing.T) {
 		handler.ServeHTTP(w, r)
 		return w.Code
 	}
-	if code := send("/typed", "not json", ""); code != http.StatusTooManyRequests {
-		t.Fatalf("other endpoint with an invalid body while full: %d, want 429 before reading the body", code)
+	if code := send("/typed", "not json", ""); code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid body while full: %d, want 422 because input is validated before a slot is taken", code)
+	}
+	if code := send("/typed", `{"request":"go"}`, ""); code != http.StatusTooManyRequests {
+		t.Fatalf("other endpoint with a valid body while full: %d, want 429", code)
 	}
 	if code := send("/secure", "go", ""); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated request while full: %d, want 401", code)
