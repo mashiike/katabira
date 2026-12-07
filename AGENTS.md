@@ -11,6 +11,8 @@ katabira is a Go CLI that runs a workflow as a DAG of nodes:
 
 Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory. A result stores text in `raw`. On success, `output` is a validated object when the node declares an output schema and a string otherwise.
 
+The run's record files (`selection.json`, `state.json`, `nodes/<id>/result.json`, and `run.json` under `serve`) carry `run-format-version` (currently `v0`, the `runFormatVersion` constant in `workflow.go`). `run --resume` refuses a run when `selection.json` is missing, or when `selection.json` or any saved `result.json` has no version or a different one, so a run written in an older format is never reused. A node without `result.json` is run again as before. The version stands for the layout of the whole run directory: when the files a run writes or their shapes change, raise it.
+
 `katabira init` writes a sample project. Its contents come from `sample.go`. `examples/` is a checked-in copy of that sample for reference. Keep its project files synchronized with `sample.go`; generated reports under `examples/reports/` are not tracked.
 
 ## Project files a workflow reads

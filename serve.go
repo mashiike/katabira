@@ -326,7 +326,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "cannot save input", http.StatusInternalServerError)
 			return
 		}
-		if err := writeJSON(filepath.Join(runDir, "run.json"), map[string]any{"status": "accepted", "tag": ep.config.Tag}); err != nil {
+		if err := writeJSON(filepath.Join(runDir, "run.json"), map[string]any{"run-format-version": runFormatVersion, "status": "accepted", "tag": ep.config.Tag}); err != nil {
 			http.Error(w, "cannot save run", http.StatusInternalServerError)
 			return
 		}
@@ -339,7 +339,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 				status = "failed"
 				slog.Error("webhook run failed", "run_id", id, "error", err)
 			}
-			record := map[string]any{"status": status, "tag": ep.config.Tag}
+			record := map[string]any{"run-format-version": runFormatVersion, "status": status, "tag": ep.config.Tag}
 			if err != nil {
 				record["error"] = err.Error()
 			}

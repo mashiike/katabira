@@ -52,6 +52,8 @@ MCP サーバー設定には `.mcp.json` を使う構想で、プロジェクト
 
 `result.json` はノード間で共通の形とする。`raw` はノードの元の出力テキストを保存する string である。成功時の `output` は、ノード定義に `output` がある場合は raw を JSON として解析・検証した object、定義がない場合は raw と同じ内容の string とする。解析・検証に失敗した場合も raw を残し、ノードを失敗として扱い、`output` は保存しない。失敗やスキップでは `output` がない場合がある。
 
+run ディレクトリに保存する JSON（`selection.json`、`state.json`、`result.json`、`serve` の `run.json`）には、保存形式の版を `run-format-version` として記録する。現行は `v0` である。`--resume` は版が記録されていない、または異なる run を再開しない。
+
 Skill の出力定義を `SKILL.md` 内の `json output-schema` コードフェンスに置く方針を採った。現行プロトタイプは `schema.yml` を使っており、移行方法は未決である。A2A の複数 Part と raw の対応も、A2A 実装時に検討する。
 
 ## 初期の公開面

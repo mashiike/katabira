@@ -113,7 +113,7 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 		t.Fatalf("unselected node b exists: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(runDir, "run.json"))
-	if err != nil || !strings.Contains(string(data), `"status": "success"`) {
+	if err != nil || !strings.Contains(string(data), `"status": "success"`) || !strings.Contains(string(data), `"run-format-version": "v0"`) {
 		t.Fatalf("run status: %s %v", data, err)
 	}
 	all := request(http.MethodPost, "/all", "free text")

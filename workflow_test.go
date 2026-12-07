@@ -178,11 +178,11 @@ func TestRunPersistsFailureAndSkipsDependents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var state map[string]string
+	var state runNodeStatus
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state["criteria"] != "failed" || state["prepare-report"] != "skipped" || state["write-report"] != "skipped" {
+	if state.NodeStatus["criteria"] != "failed" || state.NodeStatus["prepare-report"] != "skipped" || state.NodeStatus["write-report"] != "skipped" {
 		t.Fatalf("unexpected state: %v", state)
 	}
 	if _, err := os.Stat(filepath.Join(runDir, "nodes", "write-report", "result.json")); err != nil {
@@ -254,6 +254,101 @@ func TestResumeReusesSuccessfulNodes(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "a: reused") || !strings.Contains(output.String(), "b: success") {
 		t.Fatalf("resume output: %s", output.String())
+	}
+}
+
+func TestRunWritesRunFormatVersion(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\n",
+		"nodes/a.sh":   "#!/bin/sh\nprintf '{\"status\":\"success\",\"output\":\"ok\"}' > \"$KATABIRA_RESULT_FILE\"\n",
+	})
+	if err := runProject(context.Background(), project, strings.NewReader("request"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("run directory: %v, %v", runs, err)
+	}
+	runDir := filepath.Join(project, ".katabira", "runs", runs[0].Name())
+	for _, file := range []string{"selection.json", "state.json", "nodes/a/result.json"} {
+		data, err := os.ReadFile(filepath.Join(runDir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved struct {
+			RunFormatVersion string `json:"run-format-version"`
+		}
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if saved.RunFormatVersion != "v0" {
+			t.Fatalf("%s run-format-version = %q", file, saved.RunFormatVersion)
+		}
+	}
+}
+
+func TestResumeRejectsOtherRunFormatVersion(t *testing.T) {
+	setVersion := func(version any) func(*testing.T, string) {
+		return func(t *testing.T, path string) {
+			t.Helper()
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved map[string]any
+			if err := json.Unmarshal(data, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if version == nil {
+				delete(saved, "run-format-version")
+			} else {
+				saved["run-format-version"] = version
+			}
+			if err := writeJSON(path, saved); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cases := []struct {
+		name    string
+		file    string
+		mutate  func(*testing.T, string)
+		wantErr string
+	}{
+		{"成功した result.json に版がない", "nodes/a/result.json", setVersion(nil), "run-format-version"},
+		{"成功した result.json の版が違う", "nodes/a/result.json", setVersion("v1"), "run-format-version"},
+		{"失敗した result.json の版が違う", "nodes/b/result.json", setVersion("v1"), "run-format-version"},
+		{"selection.json に版がない", "selection.json", setVersion(nil), "run-format-version"},
+		{"selection.json の版が違う", "selection.json", setVersion("v1"), "run-format-version"},
+		{"selection.json がない", "selection.json", func(t *testing.T, path string) {
+			t.Helper()
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}, "resume selection is missing"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			project := writeProject(t, map[string]string{
+				"katabira.yml": "config-version: v0\nname: test\n",
+				"nodes/a.sh":   "#!/bin/sh\nprintf '{\"status\":\"success\",\"output\":\"ok\"}' > \"$KATABIRA_RESULT_FILE\"\n",
+				"nodes/b.sh":   "#!/bin/sh\n# {{ ref('a') }}\nexit 1\n",
+			})
+			if err := runProject(context.Background(), project, strings.NewReader("request"), io.Discard); err == nil {
+				t.Fatal("initial run unexpectedly succeeded")
+			}
+			runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+			if err != nil || len(runs) != 1 {
+				t.Fatalf("run directory: %v, %v", runs, err)
+			}
+			tc.mutate(t, filepath.Join(project, ".katabira", "runs", runs[0].Name(), tc.file))
+			var output strings.Builder
+			err = runProjectWithResume(context.Background(), project, strings.NewReader(""), &output, runs[0].Name())
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q, output:\n%s", err, tc.wantErr, output.String())
+			}
+		})
 	}
 }
 

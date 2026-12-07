@@ -69,11 +69,31 @@ type node struct {
 	AllowRules   []permissionRule
 }
 
+// runFormatVersion is the format of the JSON files a run writes under its run
+// directory. --resume reads saved files only when they carry this version.
+const runFormatVersion = "v0"
+
+// runSelection is selection.json: the tag and node order a run was started
+// with, which --resume must match.
+type runSelection struct {
+	RunFormatVersion string   `json:"run-format-version"`
+	Tag              string   `json:"tag"`
+	Nodes            []string `json:"nodes"`
+}
+
+// runNodeStatus is state.json: the latest status of every selected node,
+// keyed by node ID.
+type runNodeStatus struct {
+	RunFormatVersion string            `json:"run-format-version"`
+	NodeStatus       map[string]string `json:"node-status"`
+}
+
 type nodeResult struct {
-	Status  string          `json:"status"`
-	Raw     string          `json:"raw"`
-	Output  json.RawMessage `json:"output,omitempty"`
-	Remarks string          `json:"remarks,omitempty"`
+	RunFormatVersion string          `json:"run-format-version"`
+	Status           string          `json:"status"`
+	Raw              string          `json:"raw"`
+	Output           json.RawMessage `json:"output,omitempty"`
+	Remarks          string          `json:"remarks,omitempty"`
 }
 
 // nodeResponse is the fixed control response emitted by a Skill or shell node.
@@ -473,29 +493,26 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), request, 0600); err != nil {
 			return err
 		}
-		if err := writeJSON(filepath.Join(runDir, "selection.json"), struct {
-			Tag   string   `json:"tag"`
-			Nodes []string `json:"nodes"`
-		}{plan.tag, order}); err != nil {
+		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order}); err != nil {
 			return err
 		}
 	} else {
-		var selection struct {
-			Tag   string   `json:"tag"`
-			Nodes []string `json:"nodes"`
-		}
+		var selection runSelection
 		data, err := os.ReadFile(filepath.Join(runDir, "selection.json"))
-		if err == nil {
-			if err := json.Unmarshal(data, &selection); err != nil {
-				return err
-			}
-			if selection.Tag != plan.tag || !slices.Equal(selection.Nodes, order) {
-				return fmt.Errorf("resume selection differs from saved run")
-			}
-		} else if !os.IsNotExist(err) {
-			return err
-		} else if plan.tag != "" {
+		if os.IsNotExist(err) {
 			return fmt.Errorf("resume selection is missing")
+		}
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &selection); err != nil {
+			return fmt.Errorf("saved selection: %w", err)
+		}
+		if err := checkRunFormatVersion("selection.json", selection.RunFormatVersion); err != nil {
+			return err
+		}
+		if selection.Tag != plan.tag || !slices.Equal(selection.Nodes, order) {
+			return fmt.Errorf("resume selection differs from saved run")
 		}
 		request, err = os.ReadFile(filepath.Join(runDir, "input.txt"))
 		if err != nil {
@@ -503,9 +520,9 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		}
 	}
 	results := map[string]nodeResult{}
-	state := map[string]string{}
+	state := runNodeStatus{RunFormatVersion: runFormatVersion, NodeStatus: map[string]string{}}
 	for _, id := range order {
-		state[id] = "pending"
+		state.NodeStatus[id] = "pending"
 		if resumeID != "" {
 			data, err := os.ReadFile(filepath.Join(runDir, "nodes", id, "result.json"))
 			if os.IsNotExist(err) {
@@ -518,18 +535,21 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			if err := json.Unmarshal(data, &old); err != nil {
 				return fmt.Errorf("saved result for %s: %w", id, err)
 			}
+			if err := checkRunFormatVersion(filepath.Join("nodes", id, "result.json"), old.RunFormatVersion); err != nil {
+				return err
+			}
 			if old.Status == "success" {
 				if err := validateNodeResult(old, enforcedSchema(nodes[id])); err != nil {
 					return fmt.Errorf("saved result for %s: %w", id, err)
 				}
 				results[id] = old
-				state[id] = "success"
+				state.NodeStatus[id] = "success"
 			}
 		}
 	}
 	slog.Info("run started", "run_id", runID, "run_dir", runDir, "resume", resumeID != "", "nodes", order)
 	for _, id := range order {
-		if state[id] == "success" {
+		if state.NodeStatus[id] == "success" {
 			slog.Info("node reused", "run_id", runID, "node", id)
 			fmt.Fprintf(stdout, "%s: reused\n", id)
 			continue
@@ -539,7 +559,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		if err := os.MkdirAll(nodeDir, 0700); err != nil {
 			return err
 		}
-		state[id] = "running"
+		state.NodeStatus[id] = "running"
 		if err := writeJSON(filepath.Join(runDir, "state.json"), state); err != nil {
 			return err
 		}
@@ -574,8 +594,9 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		} else if !blocked {
 			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, string(request), plan.tag != "" || allowEmpty)
 		}
+		result.RunFormatVersion = runFormatVersion
 		results[id] = result
-		state[id] = result.Status
+		state.NodeStatus[id] = result.Status
 		if err := writeJSON(filepath.Join(nodeDir, "result.json"), result); err != nil {
 			return err
 		}
@@ -717,6 +738,13 @@ func validateNodeResult(result nodeResult, schema string) error {
 	case "failed", "skip_downstream":
 	default:
 		return fmt.Errorf("invalid result status %q", result.Status)
+	}
+	return nil
+}
+
+func checkRunFormatVersion(file, version string) error {
+	if version != runFormatVersion {
+		return fmt.Errorf("saved %s has run-format-version %q; this katabira resumes only %q", file, version, runFormatVersion)
 	}
 	return nil
 }

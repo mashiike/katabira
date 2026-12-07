@@ -201,11 +201,11 @@ func TestRunStopsWhenSkillChangesProtectedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var state map[string]string
+	var state runNodeStatus
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state["a"] != "failed" || state["b"] != "pending" || state["c"] != "pending" {
+	if state.NodeStatus["a"] != "failed" || state.NodeStatus["b"] != "pending" || state.NodeStatus["c"] != "pending" {
 		t.Fatalf("state = %v", state)
 	}
 }
