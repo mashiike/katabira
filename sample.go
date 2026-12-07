@@ -70,7 +70,7 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 		scalars = append(scalars, strings.TrimSpace(string(data)))
 	}
 	files := sampleFiles()
-	files["katabira.yml"] = fmt.Sprintf("config-version: %s\nname: %s\nprofile: main\nnodes:\n  +provider: %s\n  +model: %s\nendpoints:\n  - path: /compare/gemini-claude\n    methods: [POST]\n    tag: gemini-claude\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n  - path: /compare/gemini-gpt\n    methods: [POST]\n    tag: gemini-gpt\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n  - path: /compare/claude-gpt\n    methods: [POST]\n    tag: claude-gpt\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n", append([]any{supportedConfigVersion}, scalars...)...)
+	files["katabira.yml"] = fmt.Sprintf("# Project settings. Provider credentials are configured in profiles.yml.\nconfig-version: %s\nname: %s\nprofile: main\n\n# Defaults for Skill nodes; individual nodes can override these settings.\nnodes:\n  +provider: %s\n  +model: %s\n\n# Each endpoint runs only nodes with its tag. Set KATABIRA_WEBHOOK_TOKEN before serving.\nendpoints:\n  - path: /compare/gemini-claude\n    methods: [POST]\n    tag: gemini-claude\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n  - path: /compare/gemini-gpt\n    methods: [POST]\n    tag: gemini-gpt\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n  - path: /compare/claude-gpt\n    methods: [POST]\n    tag: claude-gpt\n    auth:\n      type: bearer\n      token: \"{{ env('KATABIRA_WEBHOOK_TOKEN') }}\"\n", append([]any{supportedConfigVersion}, scalars...)...)
 	files["profiles.yml"] = sampleProfiles()
 	files[".gitignore"] = ".katabira/\n"
 	for rel, content := range files {
@@ -90,7 +90,7 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 // registered provider with its sample entry.
 func sampleProfiles() string {
 	var out strings.Builder
-	out.WriteString("profiles:\n  main:\n    providers:\n")
+	out.WriteString("# env() reads credential settings from environment variables at runtime.\n# Only providers used by selected Skill nodes are initialized.\nprofiles:\n  main:\n    providers:\n")
 	for _, registration := range providerRegistry {
 		fmt.Fprintf(&out, "      %s:\n", registration.name)
 		for _, line := range strings.Split(strings.TrimSuffix(registration.sampleEntry, "\n"), "\n") {

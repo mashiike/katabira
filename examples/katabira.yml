@@ -1,9 +1,14 @@
+# Project settings. Provider credentials are configured in profiles.yml.
 config-version: v0
 name: examples
 profile: main
+
+# Defaults for Skill nodes; individual nodes can override these settings.
 nodes:
   +provider: bedrock
   +model: global.anthropic.claude-sonnet-5-5
+
+# Each endpoint runs only nodes with its tag. Set KATABIRA_WEBHOOK_TOKEN before serving.
 endpoints:
   - path: /compare/gemini-claude
     methods: [POST]

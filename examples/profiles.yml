@@ -1,3 +1,5 @@
+# env() reads credential settings from environment variables at runtime.
+# Only providers used by selected Skill nodes are initialized.
 profiles:
   main:
     providers:
