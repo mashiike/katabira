@@ -1145,12 +1145,14 @@ func sedLongOption(arg string) (string, error) {
 // files (written too with -i or -I), its -f script files, and the targets of
 // the r, R, w, and W commands inside its scripts. GNU and BSD sed read some
 // options differently (-i and -I take the next argument as a suffix in BSD,
-// -l takes a value only in GNU), so an argument whose role differs between
-// them is also scanned as a script. A long option that is not a GNU sed
+// -l takes a value only in GNU), so when either appears every input file is
+// also scanned as a script and the positional script is also checked as an
+// input file. A long option that is not a GNU sed
 // option or a unique prefix of one is an error.
 func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error) {
 	var scripts, files []pathCandidate
 	inPlace, scriptGiven, options, ambiguous := false, false, true, false
+	var positionalScript *pathCandidate
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -1210,6 +1212,7 @@ func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error
 		case !scriptGiven:
 			scriptGiven = true
 			scripts = append(scripts, pathCandidate{arg: arg})
+			positionalScript = &pathCandidate{arg: arg, expandable: expandable[i]}
 		default:
 			files = append(files, pathCandidate{arg: arg, expandable: expandable[i]})
 		}
@@ -1217,6 +1220,9 @@ func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error
 	inputTools := readDenyTools
 	if inPlace {
 		inputTools = writeDenyTools
+	}
+	if ambiguous && positionalScript != nil {
+		files = append(files, *positionalScript)
 	}
 	var candidates []pathCandidate
 	for _, f := range files {
