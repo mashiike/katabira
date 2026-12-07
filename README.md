@@ -74,11 +74,16 @@ Every endpoint must declare `auth`. Values may use `env()`. Requests that fail a
 
 The issuer is discovered on the first request. While discovery has not succeeded, the endpoint answers `503` with `Retry-After`; after a failure it waits 30 seconds before trying again. `type` itself cannot use `env()`.
 
-Tags can be added through `nodes: +tags` in `katabira.yml`, `config.tags` in a node schema file, or a Skill's frontmatter. The Skill form is a space-separated string to comply with the Agent Skills `metadata` field:
+Tags can be added through `nodes: +tags` in `katabira.yml`, `config.tags` in a node schema file, or a Skill's frontmatter.
+
+A `SKILL.md` frontmatter follows the [Agent Skills specification](https://agentskills.io/specification): only its top-level fields are accepted, and katabira's own settings go under `metadata`, whose values are strings. Lists are space-separated:
 
 ```yaml
 metadata:
+  provider: bedrock
+  model: global.anthropic.claude-sonnet-5-5
   tags: "gemini-claude gemini-gpt"
+  bash-envs: "GH_TOKEN"
 ```
 
 On AWS Lambda, `serve` uses Ridge to accept HTTP events and lambroutines to keep background execution active after the 202 response. Run artifacts default to `/tmp/.katabira/runs/` there. Set `KATABIRA_RUNS_DIR` to a writable directory to change the artifact location. Lambda's `/tmp` is ephemeral; use persistent storage if run artifacts must survive execution-environment recycling. Node writes outside the run directory also need a writable destination.

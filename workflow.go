@@ -42,18 +42,16 @@ type projectConfig struct {
 	denyRules []permissionRule
 }
 
+// skillMeta is a SKILL.md frontmatter. Its fields are exactly the top-level
+// fields of the Agent Skills specification. katabira's own settings are read
+// from metadata, whose values are strings by that specification.
 type skillMeta struct {
-	Name         string `yaml:"name"`
-	Description  string `yaml:"description"`
-	AllowedTools string `yaml:"allowed-tools"`
-	Agent        struct {
-		Provider string `yaml:"provider"`
-		Model    string `yaml:"model"`
-	} `yaml:"agent"`
-	Metadata struct {
-		BashEnvs []string `yaml:"bash-envs"`
-		Tags     string   `yaml:"tags"`
-	} `yaml:"metadata"`
+	Name          string            `yaml:"name"`
+	Description   string            `yaml:"description"`
+	License       string            `yaml:"license"`
+	Compatibility string            `yaml:"compatibility"`
+	AllowedTools  string            `yaml:"allowed-tools"`
+	Metadata      map[string]string `yaml:"metadata"`
 }
 
 type node struct {
@@ -262,8 +260,10 @@ func splitSkill(source string) (skillMeta, string, error) {
 		return meta, "", fmt.Errorf("unterminated YAML frontmatter")
 	}
 	end += 4
-	if err := yaml.Unmarshal([]byte(source[4:end]), &meta); err != nil {
-		return meta, "", err
+	decoder := yaml.NewDecoder(strings.NewReader(source[4:end]))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&meta); err != nil && !errors.Is(err, io.EOF) {
+		return meta, "", fmt.Errorf("frontmatter: %w (top-level keys are those of the Agent Skills specification; katabira settings go under metadata as strings)", err)
 	}
 	return meta, source[end+5:], nil
 }

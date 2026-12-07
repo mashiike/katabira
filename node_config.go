@@ -148,17 +148,17 @@ func resolveNodeConfigsFor(nodes map[string]*node, tree *nodeConfigTree, profile
 		configs := []nodeConfig{profileDefault}
 		configs = append(configs, tree.configPath(n.ConfigPath)...)
 		configs = append(configs, n.SchemaConfig, nodeConfig{
-			Provider: n.Meta.Agent.Provider,
-			Model:    n.Meta.Agent.Model,
-			BashEnvs: n.Meta.Metadata.BashEnvs,
-			Tags:     strings.Fields(n.Meta.Metadata.Tags),
+			Provider: n.Meta.Metadata["provider"],
+			Model:    n.Meta.Metadata["model"],
+			BashEnvs: strings.Fields(n.Meta.Metadata["bash-envs"]),
+			Tags:     strings.Fields(n.Meta.Metadata["tags"]),
 		})
 		n.Config = mergeNodeConfigs(configs...)
 		if n.Kind != "skill" || !validate(n) {
 			continue
 		}
 		if n.Config.Provider == "" || n.Config.Model == "" {
-			return fmt.Errorf("node %s: provider and model are required (set them in katabira.yml nodes:, a schema file's config:, SKILL.md agent:, or the profile default)", id)
+			return fmt.Errorf("node %s: provider and model are required (set them in katabira.yml nodes:, a schema file's config:, SKILL.md metadata, or the profile default)", id)
 		}
 		if profile != nil {
 			if _, _, err := profile.configuredProvider(n.Config.Provider); err != nil {

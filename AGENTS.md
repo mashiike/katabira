@@ -28,7 +28,7 @@ Nodes depend on each other through `{{ ref('id') }}` in their templates. Each ru
   - `output` describes a flat JSON object. Field types are scalars or arrays of scalars.
   - For Skill nodes, the output schema is added to the agent instruction and the final result is validated against it.
   - For shell nodes, the result is validated against the output schema after the script finishes.
-- `SKILL.md` frontmatter: `agent: {provider, model}`, `metadata: {bash-envs, tags}`, and `allowed-tools`.
+- `SKILL.md` frontmatter follows the Agent Skills specification (https://agentskills.io/specification). Only its top-level fields (`name`, `description`, `license`, `compatibility`, `allowed-tools`, `metadata`) are accepted. katabira's settings are `metadata` keys `provider`, `model`, `bash-envs`, and `tags`; `metadata` values are strings, so lists are space-separated.
 
 ## Providers
 

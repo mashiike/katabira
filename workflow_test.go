@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -305,5 +306,41 @@ func TestRunRendersTemplateTwiceWithExecute(t *testing.T) {
 	}
 	if got := read("d"); got.Status != "success" {
 		t.Errorf("d = %+v; a ref found while parsing must run z first", got)
+	}
+}
+
+func TestSplitSkillFollowsAgentSkillsFrontmatter(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		frontmatter string
+		wantErr     bool
+		want        map[string]string
+	}{
+		{"metadata に katabira の設定を文字列で書ける", "name: a\ndescription: d\nmetadata:\n  provider: bedrock\n  model: m\n  tags: \"x y\"\n  bash-envs: \"GH_TOKEN AWS_PROFILE\"\n", false,
+			map[string]string{"provider": "bedrock", "model": "m", "tags": "x y", "bash-envs": "GH_TOKEN AWS_PROFILE"}},
+		{"仕様の license と compatibility と他クライアントの metadata キーを受け付ける", "name: a\ndescription: d\nlicense: MIT\ncompatibility: any\nmetadata:\n  author: example-org\n  version: \"1.0\"\n", false,
+			map[string]string{"author": "example-org", "version": "1.0"}},
+		{"最上位の agent は仕様にないので拒否する", "name: a\ndescription: d\nagent:\n  provider: bedrock\n", true, nil},
+		{"metadata の値の配列は拒否する", "name: a\ndescription: d\nmetadata:\n  tags: [x, y]\n", true, nil},
+		{"metadata の値のブロック配列も拒否する", "name: a\ndescription: d\nmetadata:\n  bash-envs:\n    - GH_TOKEN\n", true, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			meta, body, err := splitSkill("---\n" + tt.frontmatter + "---\nbody\n")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("splitSkill succeeded with metadata %v", meta.Metadata)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if body != "body\n" || !maps.Equal(meta.Metadata, tt.want) {
+				t.Fatalf("metadata = %v, body = %q", meta.Metadata, body)
+			}
+		})
 	}
 }

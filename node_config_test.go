@@ -61,14 +61,10 @@ sample:
 		"gpt":      {ID: "gpt", Kind: "skill", ConfigPath: []string{"sample", "gpt"}},
 		"schema":   {ID: "schema", Kind: "skill", ConfigPath: []string{"sample", "schema"}, SchemaConfig: nodeConfig{Model: "schema-model", BashEnvs: []string{"SCHEMA_ENV"}}},
 		"front": {ID: "front", Kind: "skill", ConfigPath: []string{"sample", "gpt", "front"}, SchemaConfig: nodeConfig{Model: "schema-model"},
-			Meta: skillMeta{Agent: struct {
-				Provider string `yaml:"provider"`
-				Model    string `yaml:"model"`
-			}{Provider: "claude", Model: "front-model"}}},
+			Meta: skillMeta{Metadata: map[string]string{"provider": "claude", "model": "front-model", "bash-envs": "FRONT_ENV OTHER_ENV"}}},
 		"top":            {ID: "top", Kind: "skill", ConfigPath: []string{"top"}},
 		"prepare-report": {ID: "prepare-report", Kind: "shell", ConfigPath: []string{"sample", "prepare-report"}},
 	}
-	nodes["front"].Meta.Metadata.BashEnvs = []string{"FRONT_ENV"}
 	if err := resolveNodeConfigs(nodes, tree, profile); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +76,7 @@ sample:
 		{"criteria", nodeConfig{Provider: "bedrock", Model: "sample-model", BashEnvs: []string{"ROOT_ENV", "SAMPLE_ENV"}}},
 		{"gpt", nodeConfig{Provider: "bedrock", Model: "gpt-model", BashEnvs: []string{"ROOT_ENV", "SAMPLE_ENV"}}},
 		{"schema", nodeConfig{Provider: "bedrock", Model: "schema-model", BashEnvs: []string{"ROOT_ENV", "SAMPLE_ENV", "SCHEMA_ENV"}}},
-		{"front", nodeConfig{Provider: "claude", Model: "front-model", BashEnvs: []string{"ROOT_ENV", "SAMPLE_ENV", "FRONT_ENV"}}},
+		{"front", nodeConfig{Provider: "claude", Model: "front-model", BashEnvs: []string{"ROOT_ENV", "SAMPLE_ENV", "FRONT_ENV", "OTHER_ENV"}}},
 		{"prepare-report", nodeConfig{Provider: "bedrock", Model: "sample-model", BashEnvs: []string{"ROOT_ENV", "SAMPLE_ENV", "SHELL_ENV"}}},
 	}
 	for _, tt := range tests {
@@ -96,7 +92,7 @@ sample:
 func TestNodeTagsCombineAcrossConfigLayers(t *testing.T) {
 	tree := parseNodeConfigTree(t, "+tags: [shared]\nsample:\n  +tags: [sample, shared]\n")
 	n := &node{ID: "a", Kind: "shell", ConfigPath: []string{"sample", "a"}, SchemaConfig: nodeConfig{Tags: []string{"schema"}}}
-	n.Meta.Metadata.Tags = "skill shared"
+	n.Meta.Metadata = map[string]string{"tags": "skill shared"}
 	if err := resolveNodeConfigs(map[string]*node{"a": n}, tree, nil); err != nil {
 		t.Fatal(err)
 	}
