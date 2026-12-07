@@ -479,6 +479,7 @@ func TestCheckBashFileCommandsHonorDenyRules(t *testing.T) {
 		{"BSD の sed -i '' の後のスクリプトも照合", "sed -i '' 'w nodes/a/SKILL.md' README.md", false},
 		{"BSD の sed -i -f の後のスクリプトも照合", "sed -i -f 'w nodes/a/SKILL.md' README.md", false},
 		{"BSD の sed -l で入力になる引数も照合", "sed -l s/x/y/ profiles.yml README.md", false},
+		{"BSD の sed で -l の値になる引数も照合", "sed -e p -l profiles.yml", false},
 		{"sed の正式な長いオプションは通る", "sed --quiet --expression=p README.md", true},
 		{"xargs の {} はブレース展開ではない", "ls | xargs -I{} cat {}", true},
 		{"bash -O の後の -c も照合", "bash -O extglob -c 'cat profiles.yml'", false},

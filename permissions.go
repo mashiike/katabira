@@ -1145,14 +1145,14 @@ func sedLongOption(arg string) (string, error) {
 // files (written too with -i or -I), its -f script files, and the targets of
 // the r, R, w, and W commands inside its scripts. GNU and BSD sed read some
 // options differently (-i and -I take the next argument as a suffix in BSD,
-// -l takes a value only in GNU), so when either appears every input file is
-// also scanned as a script and the positional script is also checked as an
-// input file. A long option that is not a GNU sed
-// option or a unique prefix of one is an error.
+// -l takes a value only in GNU), so when either appears every argument that
+// is not an option name, including option values, is checked both as an
+// input file and as a script. A long option that is not a GNU sed option or a
+// unique prefix of one is an error.
 func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error) {
 	var scripts, files []pathCandidate
 	inPlace, scriptGiven, options, ambiguous := false, false, true, false
-	var positionalScript *pathCandidate
+	var values []pathCandidate
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -1164,9 +1164,13 @@ func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error
 			if err != nil {
 				return nil, err
 			}
+			valueExpandable := false
 			if !hasValue && sedLongOptions[name] && i+1 < len(args) {
 				i++
-				value, hasValue = args[i], true
+				value, hasValue, valueExpandable = args[i], true, expandable[i]
+			}
+			if hasValue {
+				values = append(values, pathCandidate{arg: value, expandable: valueExpandable})
 			}
 			switch name {
 			case "--in-place":
@@ -1191,11 +1195,12 @@ func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error
 				if ch != 'e' && ch != 'f' && ch != 'l' {
 					continue
 				}
-				value := arg[j+1:]
+				value, valueExpandable := arg[j+1:], false
 				if value == "" && i+1 < len(args) {
 					i++
-					value = args[i]
+					value, valueExpandable = args[i], expandable[i]
 				}
+				values = append(values, pathCandidate{arg: value, expandable: valueExpandable})
 				switch ch {
 				case 'e':
 					scriptGiven = true
@@ -1212,25 +1217,26 @@ func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error
 		case !scriptGiven:
 			scriptGiven = true
 			scripts = append(scripts, pathCandidate{arg: arg})
-			positionalScript = &pathCandidate{arg: arg, expandable: expandable[i]}
+			values = append(values, pathCandidate{arg: arg, expandable: expandable[i]})
 		default:
 			files = append(files, pathCandidate{arg: arg, expandable: expandable[i]})
+			values = append(values, pathCandidate{arg: arg, expandable: expandable[i]})
 		}
 	}
 	inputTools := readDenyTools
 	if inPlace {
 		inputTools = writeDenyTools
 	}
-	if ambiguous && positionalScript != nil {
-		files = append(files, *positionalScript)
+	if ambiguous {
+		for _, v := range values {
+			files = append(files, v)
+			scripts = append(scripts, v)
+		}
 	}
 	var candidates []pathCandidate
 	for _, f := range files {
 		if f.arg == "" || f.arg == "-" {
 			continue
-		}
-		if ambiguous {
-			scripts = append(scripts, f)
 		}
 		if f.denyTools == nil {
 			f.denyTools = inputTools
