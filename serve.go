@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,18 +63,49 @@ type preparedEndpoint struct {
 	authenticator endpointAuthenticator
 }
 
-func runDirectory(project, id string) string {
+// runArtifactsDirectory returns the directory that holds every run of project:
+// KATABIRA_RUNS_DIR when set (relative paths are under project), otherwise
+// /tmp/.katabira/runs on Lambda and <project>/.katabira/runs elsewhere.
+func runArtifactsDirectory(project string) string {
 	root := os.Getenv("KATABIRA_RUNS_DIR")
-	if root == "" {
-		if lambroutines.OnLambdaRuntime() {
-			root = filepath.Join(os.TempDir(), ".katabira", "runs")
-		} else {
-			root = filepath.Join(project, ".katabira", "runs")
-		}
-	} else if !filepath.IsAbs(root) {
-		root = filepath.Join(project, root)
+	switch {
+	case root == "" && lambroutines.OnLambdaRuntime():
+		return filepath.Join(os.TempDir(), ".katabira", "runs")
+	case root == "":
+		return filepath.Join(project, ".katabira", "runs")
+	case !filepath.IsAbs(root):
+		return filepath.Join(project, root)
 	}
-	return filepath.Join(root, id)
+	return root
+}
+
+func runDirectory(project, id string) string {
+	return filepath.Join(runArtifactsDirectory(project), id)
+}
+
+// maxRequestBodyBytes is the largest webhook request body serve reads.
+const maxRequestBodyBytes = 10 << 20
+
+// writeFinalRunStatus records the final status of a webhook run in its run.json.
+// A failure to write is logged, because the run has already finished.
+func writeFinalRunStatus(runDir, id, status, tag string, runErr error) {
+	record := map[string]any{"run-format-version": runFormatVersion, "status": status, "tag": tag}
+	if runErr != nil {
+		record["error"] = runErr.Error()
+	}
+	if err := writeJSON(filepath.Join(runDir, "run.json"), record); err != nil {
+		slog.Error("cannot save webhook result", "run_id", id, "error", err)
+	}
+}
+
+// recordRunPanic turns a panic in a webhook run into a failed run: it logs the
+// stack, marks run.json failed, and returns the error for the run. Without it
+// the panic would end the whole serve process and every other run.
+func recordRunPanic(runDir, id, tag string, recovered any) error {
+	err := fmt.Errorf("run panicked: %v", recovered)
+	slog.Error("webhook run panicked", "run_id", id, "error", err, "stack", string(debug.Stack()))
+	writeFinalRunStatus(runDir, id, "failed", tag, err)
+	return err
 }
 
 func prepareServer(ctx context.Context, project, profilesPath, profileName string) (*preparedServer, error) {
@@ -280,7 +312,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -298,6 +330,10 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 				http.Error(w, "input: "+err.Error(), http.StatusUnprocessableEntity)
 				return
 			}
+		}
+		if serverCtx.Err() != nil {
+			http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+			return
 		}
 		select {
 		case slots <- struct{}{}:
@@ -330,22 +366,25 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "cannot save run", http.StatusInternalServerError)
 			return
 		}
-		run := func(runCtx context.Context) error {
+		run := func(runCtx context.Context) (err error) {
 			defer func() { <-slots }()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					err = recordRunPanic(runDir, id, ep.config.Tag, recovered)
+				}
+			}()
 			var output bytes.Buffer
-			err := executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), &output, "", id, true)
+			err = executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), &output, "", id, true)
 			status := "success"
-			if err != nil {
+			switch {
+			case errors.Is(err, errRunCanceled):
+				status = "canceled"
+				slog.Warn("webhook run canceled", "run_id", id, "error", err)
+			case err != nil:
 				status = "failed"
 				slog.Error("webhook run failed", "run_id", id, "error", err)
 			}
-			record := map[string]any{"run-format-version": runFormatVersion, "status": status, "tag": ep.config.Tag}
-			if err != nil {
-				record["error"] = err.Error()
-			}
-			if writeErr := writeJSON(filepath.Join(runDir, "run.json"), record); writeErr != nil {
-				slog.Error("cannot save webhook result", "run_id", id, "error", writeErr)
-			}
+			writeFinalRunStatus(runDir, id, status, ep.config.Tag, err)
 			return err
 		}
 		slotHandedToRun = true

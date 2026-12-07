@@ -3,9 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -34,13 +36,14 @@ type pathPattern struct {
 }
 
 type toolPolicy struct {
-	projectLexical string
-	projectReal    string
-	homeDir        string
-	tempRoots      []string
-	allow          []permissionRule
-	deny           []permissionRule
-	protectedFiles []string
+	projectLexical       string
+	projectReal          string
+	homeDir              string
+	tempRoots            []string
+	allow                []permissionRule
+	deny                 []permissionRule
+	protectedFiles       []string
+	selectedProfileInfos []os.FileInfo
 }
 
 var builtinDenyTokens = []string{
@@ -53,6 +56,7 @@ var builtinDenyTokens = []string{
 	"Read(/profiles.yaml)",
 	"Edit(/profiles.yaml)",
 	"Read(/.katabira/**)",
+	"Edit(/.git/**)",
 }
 
 func splitRuleList(s string) ([]string, error) {
@@ -310,6 +314,27 @@ func (p *pathPattern) resolvedPrefix() *pathPattern {
 	return &pathPattern{raw: p.raw, base: baseAbsolute, segments: append(segs, p.segments[n:]...)}
 }
 
+// runArtifactsDenyRule returns a Read deny rule, which also denies Edit, for
+// every file under dir, the directory that holds all runs of the project.
+// The built-in Read(/.katabira/**) rule covers it only when it is the default
+// directory inside the project.
+func runArtifactsDenyRule(dir string) (permissionRule, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return permissionRule{}, err
+	}
+	var segments []string
+	for _, seg := range strings.Split(strings.TrimPrefix(filepath.ToSlash(abs), "/"), "/") {
+		if seg != "" {
+			segments = append(segments, globEscaper.Replace(seg))
+		}
+	}
+	pattern := "/" + filepath.ToSlash(abs) + "/**"
+	return permissionRule{Tool: "Read", Pattern: pattern, path: &pathPattern{raw: pattern, base: baseAbsolute, segments: append(segments, "**")}}, nil
+}
+
+var globEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`)
+
 func builtinDenyRules() ([]permissionRule, error) {
 	return parseRules(builtinDenyTokens, true)
 }
@@ -323,22 +348,6 @@ func (p *toolPolicy) hasTool(names ...string) bool {
 		}
 	}
 	return false
-}
-
-func (p *toolPolicy) absPath(raw string) (string, error) {
-	if raw == "" {
-		return "", errors.New("path is empty")
-	}
-	if raw == "~" || strings.HasPrefix(raw, "~/") {
-		if p.homeDir == "" {
-			return "", errors.New("home directory is unknown")
-		}
-		raw = filepath.Join(p.homeDir, strings.TrimPrefix(raw, "~"))
-	}
-	if !filepath.IsAbs(raw) {
-		raw = filepath.Join(p.projectLexical, raw)
-	}
-	return filepath.Clean(raw), nil
 }
 
 func resolveExisting(abs string) (string, error) {
@@ -445,19 +454,49 @@ func (p *toolPolicy) protectProfile(path string) error {
 		return err
 	}
 	p.protectedFiles = append(p.protectedFiles, abs, resolved)
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return err
+	}
+	p.selectedProfileInfos = append(p.selectedProfileInfos, info)
 	return nil
 }
 
+// isSelectedProfile reports whether abs or its resolved path is a selected
+// profile file. It compares file identity as well as paths, so a different
+// spelling of the path on a case-insensitive file system or a hard link is
+// still recognized.
+func (p *toolPolicy) isSelectedProfile(abs, resolved string) bool {
+	if slices.Contains(p.protectedFiles, abs) || slices.Contains(p.protectedFiles, resolved) {
+		return true
+	}
+	if len(p.selectedProfileInfos) == 0 {
+		return false
+	}
+	info, err := os.Stat(resolved)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return slices.ContainsFunc(p.selectedProfileInfos, func(protected os.FileInfo) bool { return os.SameFile(protected, info) })
+}
+
 func (p *toolPolicy) check(raw, allowTool string, denyTools []string) (string, error) {
-	abs, err := p.absPath(raw)
+	abs, err := p.absPathFrom(p.projectLexical, raw)
 	if err != nil {
 		return "", err
 	}
+	return p.checkPathAllowed(raw, abs, allowTool, denyTools)
+}
+
+func (p *toolPolicy) checkPathAllowed(raw, abs, allowTool string, denyTools []string) (string, error) {
 	views, resolved, err := p.views(abs)
 	if err != nil {
 		return "", err
 	}
-	if slices.Contains(p.protectedFiles, abs) || slices.Contains(p.protectedFiles, resolved) {
+	if p.isSelectedProfile(abs, resolved) {
 		return "", fmt.Errorf("%s is a protected profile file", raw)
 	}
 	if rule, ok := p.denied(denyTools, views); ok {
@@ -504,6 +543,20 @@ func (p *toolPolicy) displayPath(resolved string) string {
 	return resolved
 }
 
+// simpleCommand is one simple command of a Bash tool call: its words after
+// quote removal, which of them the shell will still expand as patterns, and
+// the files its redirections open.
+type simpleCommand struct {
+	argv           []string
+	expandableArgs []bool
+	redirects      []simpleRedirect
+}
+
+type simpleRedirect struct {
+	target string
+	write  bool
+}
+
 func (p *toolPolicy) checkBash(command string) error {
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangPOSIX)).Parse(strings.NewReader(command), "")
 	if err != nil {
@@ -512,25 +565,25 @@ func (p *toolPolicy) checkBash(command string) error {
 	if len(file.Stmts) == 0 {
 		return errors.New("command is empty")
 	}
-	var commands [][]string
+	var commands []simpleCommand
 	for _, stmt := range file.Stmts {
-		if err := p.collectCommands(stmt, &commands); err != nil {
+		if err := collectCommands(stmt, &commands); err != nil {
 			return err
 		}
 	}
-	for _, argv := range commands {
-		if err := p.checkCommandDenied(argv, 0); err != nil {
+	for _, c := range commands {
+		if err := p.checkCommandDenied(c, 0); err != nil {
 			return err
 		}
-		allowed, err := p.commandAllowed(argv, 0)
+		allowed, err := p.commandAllowed(c.argv, 0)
 		if err != nil {
 			return err
 		}
 		if !allowed {
-			return fmt.Errorf("command %q is not allowed by this node's Bash rules", strings.Join(argv, " "))
+			return fmt.Errorf("command %q is not allowed by this node's Bash rules", strings.Join(c.argv, " "))
 		}
 	}
-	return nil
+	return p.checkBashFileAccess(commands, []string{p.projectLexical}, 0)
 }
 
 const maxCommandNesting = 8
@@ -552,48 +605,48 @@ var allowUnwrappableWrappers = map[string]map[string]bool{
 
 var commandShells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
 
-func (p *toolPolicy) checkCommandDenied(argv []string, depth int) error {
+func (p *toolPolicy) checkCommandDenied(c simpleCommand, depth int) error {
 	if depth > maxCommandNesting {
 		return errors.New("commands are nested too deeply")
 	}
-	line := strings.Join(argv, " ")
+	line := strings.Join(c.argv, " ")
 	candidates := []string{line}
-	if strings.Contains(argv[0], "/") {
-		candidates = append(candidates, strings.Join(append([]string{path.Base(argv[0])}, argv[1:]...), " "))
+	if strings.Contains(c.argv[0], "/") {
+		candidates = append(candidates, strings.Join(append([]string{path.Base(c.argv[0])}, c.argv[1:]...), " "))
 	}
 	for _, rule := range p.deny {
 		if rule.Tool != "Bash" {
 			continue
 		}
-		for _, c := range candidates {
-			if rule.Pattern == "" || commandMatches(rule.Pattern, c) {
+		for _, candidate := range candidates {
+			if rule.Pattern == "" || commandMatches(rule.Pattern, candidate) {
 				return fmt.Errorf("command %q is denied by Bash(%s)", line, rule.Pattern)
 			}
 		}
 	}
-	inner, err := p.denyCheckTargets(argv)
+	inner, err := denyCheckTargets(c)
 	if err != nil {
 		return err
 	}
-	for _, c := range inner {
-		if err := p.checkCommandDenied(c, depth+1); err != nil {
+	for _, ic := range inner {
+		if err := p.checkCommandDenied(ic, depth+1); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *toolPolicy) denyCheckTargets(argv []string) ([][]string, error) {
-	name := path.Base(argv[0])
+func denyCheckTargets(c simpleCommand) ([]simpleCommand, error) {
+	name := path.Base(c.argv[0])
 	switch {
 	case commandWrappers[name]:
-		var targets [][]string
-		for i := 1; i < len(argv); i++ {
-			targets = append(targets, argv[i:])
+		var targets []simpleCommand
+		for i := 1; i < len(c.argv); i++ {
+			targets = append(targets, simpleCommand{argv: c.argv[i:], expandableArgs: c.expandableArgs[i:]})
 			if name == "env" {
-				script, ok := envSplitString(argv[i], argv[i+1:])
+				script, ok := envSplitString(c.argv[i], c.argv[i+1:])
 				if ok {
-					commands, err := p.parseScript(name+" -S", script)
+					commands, err := parseScript(name+" -S", script)
 					if err != nil {
 						return nil, err
 					}
@@ -603,11 +656,11 @@ func (p *toolPolicy) denyCheckTargets(argv []string) ([][]string, error) {
 		}
 		return targets, nil
 	case commandShells[name]:
-		script, ok := shellScriptArg(argv[1:])
-		if !ok {
-			return nil, nil
+		script, found, err := shellScriptArg(c.argv[1:])
+		if err != nil || !found {
+			return nil, err
 		}
-		return p.parseScript(name+" -c", script)
+		return parseScript(name+" -c", script)
 	}
 	return nil, nil
 }
@@ -637,7 +690,7 @@ func (p *toolPolicy) commandAllowed(argv []string, depth int) (bool, error) {
 			return true, nil
 		}
 	}
-	inner, err := p.allowCheckTargets(argv)
+	inner, err := allowCheckTargets(argv)
 	if err != nil || len(inner) == 0 {
 		return false, err
 	}
@@ -650,7 +703,7 @@ func (p *toolPolicy) commandAllowed(argv []string, depth int) (bool, error) {
 	return true, nil
 }
 
-func (p *toolPolicy) allowCheckTargets(argv []string) ([][]string, error) {
+func allowCheckTargets(argv []string) ([][]string, error) {
 	name := path.Base(argv[0])
 	if flags, ok := allowUnwrappableWrappers[name]; ok {
 		rest, ok := stripWrapperOptions(name, flags, argv[1:])
@@ -660,11 +713,19 @@ func (p *toolPolicy) allowCheckTargets(argv []string) ([][]string, error) {
 		return [][]string{rest}, nil
 	}
 	if commandShells[name] {
-		script, ok := shellScriptArg(argv[1:])
-		if !ok {
-			return nil, nil
+		script, found, err := shellScriptArg(argv[1:])
+		if err != nil || !found {
+			return nil, err
 		}
-		return p.parseScript(name+" -c", script)
+		commands, err := parseScript(name+" -c", script)
+		if err != nil {
+			return nil, err
+		}
+		argvs := make([][]string, 0, len(commands))
+		for _, c := range commands {
+			argvs = append(argvs, c.argv)
+		}
+		return argvs, nil
 	}
 	return nil, nil
 }
@@ -698,42 +759,99 @@ func stripWrapperOptions(name string, flags map[string]bool, args []string) ([]s
 	return rest, true
 }
 
-func (p *toolPolicy) parseScript(label, script string) ([][]string, error) {
+func parseScript(label, script string) ([]simpleCommand, error) {
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangPOSIX)).Parse(strings.NewReader(script), "")
 	if err != nil {
 		return nil, fmt.Errorf("cannot parse %s script: %w", label, err)
 	}
-	var commands [][]string
+	var commands []simpleCommand
 	for _, stmt := range file.Stmts {
-		if err := p.collectCommands(stmt, &commands); err != nil {
+		if err := collectCommands(stmt, &commands); err != nil {
 			return nil, fmt.Errorf("%s script: %w", label, err)
 		}
 	}
 	return commands, nil
 }
 
-func shellScriptArg(args []string) (string, bool) {
-	for i, arg := range args {
-		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
-			return "", false
+var shellLongOptionsWithValue = map[string]bool{"--rcfile": true, "--init-file": true}
+
+// shellScriptArg finds the script a shell runs from its -c option, following
+// POSIX sh option syntax: option groups, -o/+o with a name, then an optional
+// "--". found is false when the shell has no -c option. An option it does not
+// know makes the script undecidable, which is an error when -c is present.
+func shellScriptArg(args []string) (script string, found bool, err error) {
+	hasC := false
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--" || arg == "-" {
+			i++
+			break
 		}
-		if !strings.HasPrefix(arg, "--") && strings.Contains(arg[1:], "c") {
-			if i+1 < len(args) {
-				return args[i+1], true
+		if len(arg) < 2 || (arg[0] != '-' && arg[0] != '+') {
+			if !hasC && slices.ContainsFunc(args[i:], isShellCOption) {
+				return "", true, fmt.Errorf("cannot tell which script the shell runs: %q comes before -c", arg)
 			}
-			return "", false
+			break
+		}
+		i++
+		if strings.HasPrefix(arg, "--") {
+			if shellLongOptionsWithValue[arg] {
+				i++
+				continue
+			}
+			if !shellLongOptionKnown(arg) {
+				if hasC || slices.ContainsFunc(args[i:], isShellCOption) {
+					return "", true, fmt.Errorf("cannot tell which script the shell runs with option %q", arg)
+				}
+				return "", false, nil
+			}
+			continue
+		}
+		for _, ch := range arg[1:] {
+			switch ch {
+			case 'c':
+				if arg[0] == '-' {
+					hasC = true
+				}
+			case 'o', 'O':
+				i++
+			}
 		}
 	}
-	return "", false
+	if !hasC {
+		return "", false, nil
+	}
+	if i >= len(args) {
+		return "", true, errors.New("shell -c option has no script")
+	}
+	return args[i], true, nil
 }
 
-func (p *toolPolicy) collectCommands(stmt *syntax.Stmt, out *[][]string) error {
+func shellLongOptionKnown(arg string) bool {
+	switch arg {
+	case "--norc", "--noprofile", "--login", "--posix", "--noediting", "--restricted", "--verbose":
+		return true
+	}
+	return false
+}
+
+func isShellCOption(arg string) bool {
+	return len(arg) > 1 && arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[1:], 'c')
+}
+
+func collectCommands(stmt *syntax.Stmt, out *[]simpleCommand) error {
 	if stmt.Negated || stmt.Background || stmt.Coprocess || stmt.Disown {
 		return errors.New("only plain commands joined by &&, ||, ;, and | are allowed")
 	}
+	var redirects []simpleRedirect
 	for _, r := range stmt.Redirs {
-		if err := p.checkRedirect(r); err != nil {
+		redirect, opensFile, err := validateRedirect(r)
+		if err != nil {
 			return err
+		}
+		if opensFile {
+			redirects = append(redirects, redirect)
 		}
 	}
 	switch cmd := stmt.Cmd.(type) {
@@ -747,62 +865,420 @@ func (p *toolPolicy) collectCommands(stmt *syntax.Stmt, out *[][]string) error {
 		if hasUnquotedPattern(cmd.Args[0]) {
 			return errors.New("command names must not contain unquoted *, ?, [, {, or ~")
 		}
-		argv := make([]string, 0, len(cmd.Args))
+		c := simpleCommand{argv: make([]string, 0, len(cmd.Args)), expandableArgs: make([]bool, 0, len(cmd.Args)), redirects: redirects}
 		for _, w := range cmd.Args {
 			s, err := literalWord(w)
 			if err != nil {
 				return err
 			}
-			argv = append(argv, s)
+			c.argv = append(c.argv, s)
+			c.expandableArgs = append(c.expandableArgs, hasUnquotedPattern(w))
 		}
-		*out = append(*out, argv)
+		*out = append(*out, c)
 		return nil
 	case *syntax.BinaryCmd:
+		if len(redirects) > 0 {
+			return errors.New("redirections must follow a single command")
+		}
 		switch cmd.Op {
 		case syntax.AndStmt, syntax.OrStmt, syntax.Pipe:
 		default:
 			return fmt.Errorf("operator %s is not allowed", cmd.Op)
 		}
-		if err := p.collectCommands(cmd.X, out); err != nil {
+		if err := collectCommands(cmd.X, out); err != nil {
 			return err
 		}
-		return p.collectCommands(cmd.Y, out)
+		return collectCommands(cmd.Y, out)
 	default:
 		return errors.New("only plain commands joined by &&, ||, ;, and | are allowed")
 	}
 }
 
-func (p *toolPolicy) checkRedirect(r *syntax.Redirect) error {
+// validateRedirect validates a redirection and returns the file it opens.
+// opensFile is false for descriptor duplication and the /dev/null, /dev/stdout
+// and /dev/stderr targets, which need no path check.
+func validateRedirect(r *syntax.Redirect) (redirect simpleRedirect, opensFile bool, err error) {
 	switch r.Op {
 	case syntax.DplOut, syntax.DplIn:
 		target, err := literalWord(r.Word)
 		if err != nil {
-			return err
+			return simpleRedirect{}, false, err
 		}
 		if target != "-" && strings.Trim(target, "0123456789") != "" {
-			return fmt.Errorf("redirect %s%s is not allowed", r.Op, target)
+			return simpleRedirect{}, false, fmt.Errorf("redirect %s%s is not allowed", r.Op, target)
 		}
-		return nil
+		return simpleRedirect{}, false, nil
 	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrInOut, syntax.RdrIn:
 		target, err := literalWord(r.Word)
 		if err != nil {
-			return err
+			return simpleRedirect{}, false, err
 		}
 		if strings.ContainsAny(target, "*?[") || strings.HasPrefix(target, "~") {
-			return fmt.Errorf("redirect target %q must be a plain path", target)
+			return simpleRedirect{}, false, fmt.Errorf("redirect target %q must be a plain path", target)
 		}
 		if target == "/dev/null" || target == "/dev/stdout" || target == "/dev/stderr" {
+			return simpleRedirect{}, false, nil
+		}
+		return simpleRedirect{target: target, write: r.Op != syntax.RdrIn}, true, nil
+	default:
+		return simpleRedirect{}, false, fmt.Errorf("redirect %s is not allowed", r.Op)
+	}
+}
+
+// checkBashFileAccess checks the files that commands open through redirections
+// and through the operands of pathCheckedCommands. dirs holds every
+// directory a command may run in: cd adds its target without dropping the
+// previous directory, because cd can fail or run in a pipeline subshell.
+// unknownDirectory stands for a directory that cannot be determined.
+func (p *toolPolicy) checkBashFileAccess(commands []simpleCommand, dirs []string, depth int) error {
+	if depth > maxCommandNesting {
+		return errors.New("commands are nested too deeply")
+	}
+	for _, c := range commands {
+		for _, r := range c.redirects {
+			if err := p.checkRedirect(dirs, r); err != nil {
+				return err
+			}
+		}
+		if path.Base(c.argv[0]) == "cd" {
+			var err error
+			if dirs, err = p.addCdDirectories(dirs, c); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := p.checkFileCommand(dirs, c); err != nil {
+			return err
+		}
+		inner, err := denyCheckTargets(c)
+		if err != nil {
+			return err
+		}
+		if commandWrappers[path.Base(c.argv[0])] {
+			for _, ic := range inner {
+				if path.Base(ic.argv[0]) != "cd" {
+					continue
+				}
+				if dirs, err = p.addCdDirectories(dirs, ic); err != nil {
+					return err
+				}
+			}
+		}
+		if err := p.checkBashFileAccess(inner, slices.Clone(dirs), depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const (
+	unknownDirectory = ""
+	maxCdDirectories = 32
+)
+
+// addCdDirectories returns dirs with the directories a cd command may move
+// to added, keeping the previous ones. A target that cannot be determined
+// adds unknownDirectory. It fails when the candidates exceed
+// maxCdDirectories, which keeps a chain of cd commands from growing them
+// without bound.
+func (p *toolPolicy) addCdDirectories(dirs []string, c simpleCommand) ([]string, error) {
+	args, expandable := c.argv[1:], c.expandableArgs[1:]
+	for len(args) > 0 && (args[0] == "-L" || args[0] == "-P") {
+		args, expandable = args[1:], expandable[1:]
+	}
+	if len(args) > 0 && args[0] == "--" {
+		args, expandable = args[1:], expandable[1:]
+	}
+	next := slices.Clone(dirs)
+	add := func(dir string) error {
+		if slices.Contains(next, dir) {
 			return nil
 		}
-		if r.Op == syntax.RdrIn {
-			_, err = p.checkRead(target)
-		} else {
-			_, err = p.checkWrite(target)
+		if len(next) >= maxCdDirectories {
+			return fmt.Errorf("too many directories are possible after cd; use absolute paths")
 		}
-		return err
-	default:
-		return fmt.Errorf("redirect %s is not allowed", r.Op)
+		next = append(next, dir)
+		return nil
 	}
+	target := "~"
+	switch {
+	case len(args) == 1 && args[0] != "-" && !expandable[0]:
+		target = args[0]
+	case len(args) != 0:
+		return next, add(unknownDirectory)
+	}
+	for _, dir := range dirs {
+		abs, err := p.absPathFrom(dir, target)
+		if err != nil {
+			abs = unknownDirectory
+		}
+		if err := add(abs); err != nil {
+			return nil, err
+		}
+	}
+	return next, nil
+}
+
+// absPathFrom returns raw as an absolute, cleaned path, resolving a relative
+// path from dir and a leading ~ or ~/ from the home directory. A relative
+// path cannot be resolved from unknownDirectory.
+func (p *toolPolicy) absPathFrom(dir, raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("path is empty")
+	}
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		if p.homeDir == "" {
+			return "", errors.New("home directory is unknown")
+		}
+		raw = filepath.Join(p.homeDir, strings.TrimPrefix(raw, "~"))
+	}
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	if dir == unknownDirectory {
+		return "", fmt.Errorf("cannot tell which directory %q is relative to after cd", raw)
+	}
+	return filepath.Clean(filepath.Join(dir, raw)), nil
+}
+
+func (p *toolPolicy) checkRedirect(dirs []string, r simpleRedirect) error {
+	allowTool, denyTools := "Read", []string{"Read"}
+	if r.write {
+		allowTool, denyTools = "Edit", []string{"Read", "Edit"}
+	}
+	for _, dir := range dirs {
+		abs, err := p.absPathFrom(dir, r.target)
+		if err != nil {
+			return err
+		}
+		if _, err := p.checkPathAllowed(r.target, abs, allowTool, denyTools); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pathCheckedCommands are the commands whose file operands the Bash tool
+// checks against Read and Edit deny rules, the same set Claude Code names for
+// its own Bash checks. Other commands can still read or write denied files.
+var pathCheckedCommands = map[string]bool{"cat": true, "head": true, "tail": true, "sed": true, "tee": true}
+
+var (
+	readDenyTools  = []string{"Read"}
+	writeDenyTools = []string{"Read", "Edit"}
+)
+
+type pathCandidate struct {
+	arg        string
+	expandable bool
+	denyTools  []string
+}
+
+// commandPathCandidates returns the arguments of one call of a
+// pathCheckedCommands command that may name files, with the deny rule kinds
+// each must pass: Read for files read, Read and Edit for files written. Option
+// values other than sed's are included; a value that names no denied file
+// passes, so they need no parsing.
+func commandPathCandidates(c simpleCommand) []pathCandidate {
+	name := path.Base(c.argv[0])
+	if !pathCheckedCommands[name] {
+		return nil
+	}
+	if name == "sed" {
+		return sedPathCandidates(c.argv[1:], c.expandableArgs[1:])
+	}
+	denyTools := readDenyTools
+	if name == "tee" {
+		denyTools = writeDenyTools
+	}
+	var candidates []pathCandidate
+	options := true
+	for i := 1; i < len(c.argv); i++ {
+		arg := c.argv[i]
+		switch {
+		case arg == "" || arg == "-":
+			continue
+		case options && arg == "--":
+			options = false
+			continue
+		case options && strings.HasPrefix(arg, "-"):
+			if _, value, ok := strings.Cut(arg, "="); ok && value != "" {
+				candidates = append(candidates, pathCandidate{arg: value, expandable: c.expandableArgs[i], denyTools: denyTools})
+			}
+			continue
+		}
+		candidates = append(candidates, pathCandidate{arg: arg, expandable: c.expandableArgs[i], denyTools: denyTools})
+	}
+	return candidates
+}
+
+// sedPathCandidates returns the files a sed call reads or writes: its input
+// files (written too with -i or -I), its -f script files, and the targets of
+// the r, R, w, and W commands inside its scripts. Script text itself is not
+// treated as a path.
+func sedPathCandidates(args []string, expandable []bool) []pathCandidate {
+	var scripts, files []pathCandidate
+	inPlace, scriptGiven, options := false, false, true
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case options && arg == "--":
+			options = false
+		case options && strings.HasPrefix(arg, "--"):
+			name, value, hasValue := strings.Cut(arg, "=")
+			switch {
+			case strings.HasPrefix(name, "--in-place"):
+				inPlace = true
+			case name == "--expression" || name == "--file":
+				if !hasValue && i+1 < len(args) {
+					i++
+					value = args[i]
+				}
+				scriptGiven = true
+				if name == "--expression" {
+					scripts = append(scripts, pathCandidate{arg: value})
+				} else {
+					files = append(files, pathCandidate{arg: value, denyTools: readDenyTools})
+				}
+			}
+		case options && len(arg) > 1 && arg[0] == '-':
+			for j := 1; j < len(arg); j++ {
+				ch := arg[j]
+				if ch == 'i' || ch == 'I' {
+					inPlace = true
+					break
+				}
+				if ch != 'e' && ch != 'f' {
+					continue
+				}
+				value := arg[j+1:]
+				if value == "" && i+1 < len(args) {
+					i++
+					value = args[i]
+				}
+				scriptGiven = true
+				if ch == 'e' {
+					scripts = append(scripts, pathCandidate{arg: value})
+				} else {
+					files = append(files, pathCandidate{arg: value, denyTools: readDenyTools})
+				}
+				break
+			}
+		case !scriptGiven:
+			scriptGiven = true
+			scripts = append(scripts, pathCandidate{arg: arg})
+		default:
+			files = append(files, pathCandidate{arg: arg, expandable: expandable[i]})
+		}
+	}
+	inputTools := readDenyTools
+	if inPlace {
+		inputTools = writeDenyTools
+	}
+	var candidates []pathCandidate
+	for _, f := range files {
+		if f.arg == "" || f.arg == "-" {
+			continue
+		}
+		if f.denyTools == nil {
+			f.denyTools = inputTools
+		}
+		candidates = append(candidates, f)
+	}
+	for _, s := range scripts {
+		candidates = append(candidates, sedScriptFileTargets(s.arg)...)
+	}
+	return candidates
+}
+
+var sedFileCommand = regexp.MustCompile(`([rRwW])[ \t]*([^\n;}]+)`)
+
+// sedScriptFileTargets returns every text that follows an r, R, w, or W in a
+// sed script, as a file the script may read (r, R) or write (w, W). It does
+// not parse the script, so it also returns text from inside regular
+// expressions and replacements; such text names no denied file and passes.
+func sedScriptFileTargets(script string) []pathCandidate {
+	var candidates []pathCandidate
+	for _, m := range sedFileCommand.FindAllStringSubmatch(script, -1) {
+		target := strings.TrimSpace(m[2])
+		if target == "" {
+			continue
+		}
+		denyTools := readDenyTools
+		if m[1] == "w" || m[1] == "W" {
+			denyTools = writeDenyTools
+		}
+		candidates = append(candidates, pathCandidate{arg: target, denyTools: denyTools})
+	}
+	return candidates
+}
+
+func (p *toolPolicy) checkFileCommand(dirs []string, c simpleCommand) error {
+	for _, candidate := range commandPathCandidates(c) {
+		if err := p.checkPathCandidate(dirs, path.Base(c.argv[0]), candidate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *toolPolicy) checkPathCandidate(dirs []string, command string, candidate pathCandidate) error {
+	if candidate.expandable {
+		switch {
+		case strings.Contains(candidate.arg, "["):
+			return fmt.Errorf("operand %q of %s must not use [ ] patterns", candidate.arg, command)
+		case strings.HasPrefix(candidate.arg, "~") && candidate.arg != "~" && !strings.HasPrefix(candidate.arg, "~/"):
+			return fmt.Errorf("operand %q of %s must not use ~user or ~+ expansion", candidate.arg, command)
+		case strings.Contains(candidate.arg, "{") && (strings.Contains(candidate.arg, ",") || strings.Contains(candidate.arg, "..")):
+			return fmt.Errorf("operand %q of %s must not use brace expansion", candidate.arg, command)
+		}
+	}
+	for _, dir := range dirs {
+		abs, err := p.absPathFrom(dir, candidate.arg)
+		if err != nil {
+			return err
+		}
+		paths := []string{abs}
+		if candidate.expandable {
+			pattern := globEscaper.Replace(filepath.Dir(abs)) + string(filepath.Separator) + filepath.Base(abs)
+			if !filepath.IsAbs(candidate.arg) {
+				base := dir
+				if strings.HasPrefix(candidate.arg, "~") {
+					base = p.homeDir
+				}
+				rel := strings.TrimPrefix(strings.TrimPrefix(candidate.arg, "~"), "/")
+				pattern = filepath.Join(globEscaper.Replace(base), rel)
+			}
+			matches, err := filepath.Glob(pattern)
+			if err != nil {
+				return fmt.Errorf("operand %q of %s: %w", candidate.arg, command, err)
+			}
+			paths = append(paths, matches...)
+		}
+		for _, abs := range paths {
+			if err := p.checkPathDenied(candidate.arg, abs, candidate.denyTools); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkPathDenied reports whether abs is a selected profile file or matches
+// a deny rule of one of denyTools. Unlike checkPathAllowed it does not limit
+// abs to the project, temp, and allowed directories.
+func (p *toolPolicy) checkPathDenied(raw, abs string, denyTools []string) error {
+	views, resolved, err := p.views(abs)
+	if err != nil {
+		return err
+	}
+	if p.isSelectedProfile(abs, resolved) {
+		return fmt.Errorf("%s is a protected profile file", raw)
+	}
+	if rule, ok := p.denied(denyTools, views); ok {
+		return fmt.Errorf("%s is denied by %s", raw, rule)
+	}
+	return nil
 }
 
 func hasUnquotedPattern(w *syntax.Word) bool {

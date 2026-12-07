@@ -65,7 +65,8 @@ func TestAgentCoreWebSearch(t *testing.T) {
 }
 
 func TestWebFetchRejectsPrivateAddressesAndExtractsHTML(t *testing.T) {
-	for _, raw := range []string{"http://localhost/", "http://127.0.0.1/", "http://[::1]/", "http://169.254.169.254/", "file:///etc/passwd"} {
+	for _, raw := range []string{"http://localhost/", "http://127.0.0.1/", "http://[::1]/", "http://169.254.169.254/", "file:///etc/passwd",
+		"http://100.100.100.200/", "http://198.18.0.1/", "http://[64:ff9b::a9fe:a9fe]/", "http://[2002:a00:1::]/", "http://[::a00:1]/"} {
 		if err := validateWebURL(raw); err == nil {
 			t.Errorf("accepted %s", raw)
 		}

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema"
@@ -549,6 +550,11 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 	}
 	slog.Info("run started", "run_id", runID, "run_dir", runDir, "resume", resumeID != "", "nodes", order)
 	for _, id := range order {
+		if err := ctx.Err(); err != nil {
+			fmt.Fprintf(stdout, "run: %s\n", runDir)
+			slog.Warn("run canceled", "run_id", runID, "error", err)
+			return fmt.Errorf("%w: %w", errRunCanceled, err)
+		}
 		if state.NodeStatus[id] == "success" {
 			slog.Info("node reused", "run_id", runID, "node", id)
 			fmt.Fprintf(stdout, "%s: reused\n", id)
@@ -594,6 +600,13 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		} else if !blocked {
 			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, string(request), plan.tag != "" || allowEmpty)
 		}
+		if ctx.Err() != nil && result.Status == "failed" && !blocked {
+			remarks := "run canceled: " + ctx.Err().Error()
+			if result.Remarks != "" {
+				remarks += "; " + result.Remarks
+			}
+			result = nodeResult{Status: "canceled", Raw: result.Raw, Remarks: remarks}
+		}
 		result.RunFormatVersion = runFormatVersion
 		results[id] = result
 		state.NodeStatus[id] = result.Status
@@ -611,6 +624,12 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		}
 	}
 	fmt.Fprintf(stdout, "run: %s\n", runDir)
+	for _, id := range order {
+		if results[id].Status == "canceled" {
+			slog.Warn("run canceled", "run_id", runID, "node", id)
+			return fmt.Errorf("%w: node %s was canceled", errRunCanceled, id)
+		}
+	}
 	var failed []string
 	for _, id := range order {
 		if results[id].Status == "failed" {
@@ -625,6 +644,10 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 	return nil
 }
 
+// errRunCanceled marks a run that stopped because its context was canceled,
+// such as by SIGINT or SIGTERM, rather than because a node failed.
+var errRunCanceled = errors.New("run canceled")
+
 func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Duration, skipped bool) {
 	attrs := []any{"run_id", runID, "node", id, "kind", kind, "status", result.Status}
 	if !skipped {
@@ -636,7 +659,7 @@ func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Durat
 	switch result.Status {
 	case "failed":
 		slog.Error("node finished", attrs...)
-	case "skipped", "skip_downstream":
+	case "skipped", "skip_downstream", "canceled":
 		slog.Warn("node finished", attrs...)
 	default:
 		slog.Info("node finished", attrs...)
@@ -697,7 +720,12 @@ func enforcedSchema(n *node) string {
 
 func runShell(ctx context.Context, project, nodeDir, script, schema string) nodeResult {
 	resultPath := filepath.Join(nodeDir, "shell-result.json")
+	if err := os.Remove(resultPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nodeResult{Status: "failed", Remarks: "remove previous shell result: " + err.Error()}
+	}
 	cmd := exec.CommandContext(ctx, "/bin/sh", filepath.Join(nodeDir, "rendered.sh"))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.Dir = project
 	cmd.Env = append(os.Environ(), "KATABIRA_RESULT_FILE="+resultPath)
 	trace, err := os.Create(filepath.Join(nodeDir, "trace.log"))

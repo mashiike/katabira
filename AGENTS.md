@@ -38,7 +38,7 @@ An LLM service is a `provider` (`provider.go`). Its only required method is `Mod
 
 - Each provider lives in its own `provider_<name>.go` and is listed in `providerRegistry` with its name, aliases, default `profiles.yml` entry, and build function. Adding a provider means adding that file and one registry line.
 - A provider reads only its own `profiles.yml` entry. katabira renders every `env()` in the entry first and passes it as `renderedSettings`; `Decode` rejects keys that the provider's settings type does not have.
-- When a project has no `profiles.yml`, the built-in profile configures every registered provider with its defaults. `katabira init` writes the same defaults.
+- When a project has no `profiles.yml` and neither `--profiles`, `--profile`, nor `katabira.yml` `profile` names one, the built-in profile configures every registered provider with its defaults. `katabira init` writes the same defaults.
 - `prepareProject` builds the providers used by the selected Skill nodes before any node runs, so a bad credential stops the run (or `serve` startup) early. One provider is shared by every node of a run and, under `serve`, by every request to the same endpoint, so it must be safe for concurrent use.
 - Keep what crosses the `provider` boundary serializable (model names, `model.LLMRequest`/`LLMResponse`, query strings, `webResult`) so that a provider can later run as an external plugin.
 
@@ -69,8 +69,9 @@ Node bodies are rendered with Gonja (`template.go`):
 - Two passes: parse (`execute` is false) records `ref()` calls as dependencies; execute (`execute` is true) renders again with real values.
 - Variables: `env`, `ref`, `selected`, `execute`, `run_id`.
 - `run --tag NAME` selects nodes with that tag before preparation. `selected('id')` tests membership, so a shared node can conditionally call `ref()` for only the selected upstream nodes. No tag selects all nodes.
-- `serve` prepares and validates every endpoint DAG at startup. It accepts valid requests with HTTP 202 and executes them asynchronously: goroutines locally, lambroutines internal extension on Lambda. Ridge bridges Lambda HTTP events. Run status is written to `run.json`.
-- Run artifacts default to `<project>/.katabira/runs/` locally and `/tmp/.katabira/runs/` on Lambda; `KATABIRA_RUNS_DIR` overrides the root.
+- `serve` prepares and validates every endpoint DAG at startup. It accepts valid requests with HTTP 202 and executes them asynchronously: goroutines locally, lambroutines internal extension on Lambda. Ridge bridges Lambda HTTP events. Run status (`accepted`, then `success`, `failed`, or `canceled`) is written to `run.json`. A request body larger than 10 MiB gets `413`.
+- SIGINT or SIGTERM cancels the context of `run` and `serve`. `serve` stops accepting requests (`503`) and cancels in-flight runs. A canceled run stops before its next node; a node that failed because of the cancellation is recorded as `canceled`, and `run.json` says `canceled` (`errRunCanceled`). A run whose nodes all finished before the signal keeps its own status. `--resume` runs canceled nodes again. A second signal exits at once. A panic inside a webhook run is recovered and recorded as `failed` so that it does not end the process.
+- Run artifacts default to `<project>/.katabira/runs/` locally and `/tmp/.katabira/runs/` on Lambda; `KATABIRA_RUNS_DIR` overrides the root (`runArtifactsDirectory`). `clean` removes the default directory as a whole; under `KATABIRA_RUNS_DIR` or on Lambda it removes only subdirectories that hold `selection.json` or `run.json`.
 - At execute time, a `ref()` to a node with no successful result in this run is an error.
 - Enabled control structures: `if`, `for`, `raw`, `set`. `include`, `extends`, `import`, and `macro` are intentionally disabled.
 - To keep literal `{{ }}` in a node body, wrap it in `{% raw %}`. The delimiters are not configurable.
@@ -82,9 +83,13 @@ Node bodies are rendered with Gonja (`template.go`):
 
 Skill-node tools (`Read`, `Glob`, `Grep`, `Write`, `Bash`, `ReadNodeResult`, web tools) are granted through the `allowed-tools` field of the Agent Skills specification. The code is in `permissions.go`.
 
-- Built-in denies cannot be removed (`builtinDenyTokens`): `katabira.yml`/`.yaml`, `nodes/**`, and `.mcp.json` are not editable; `profiles.yml`/`.yaml` and `.katabira/**` are not readable.
+- Built-in denies cannot be removed (`builtinDenyTokens`): `katabira.yml`/`.yaml`, `nodes/**`, `.mcp.json`, and `.git/**` are not editable; `profiles.yml`/`.yaml` and `.katabira/**` are not readable. The directory that holds the runs is also denied wherever it is (`runArtifactsDenyRule`); a Skill node fails when that directory contains the project (for example `KATABIRA_RUNS_DIR=.`), because the rule would deny the whole project. A profile file selected outside the project is protected by file identity.
 - By default, file tools may access only the project directory and the temp directories.
 - Bash commands are parsed as POSIX sh, and only simple commands joined by `&&`, `||`, `;`, and `|` are allowed.
+- Bash checks redirection targets like the file tools: deny rules apply, and the target must be inside the project, the temp directories, or an allowed path.
+- Bash applies Read and Edit deny rules, but not the project limit, to the file operands of `cat`, `head`, `tail`, `sed`, and `tee` (`pathCheckedCommands`), the set Claude Code checks. `tee`, `sed -i`/`-I`, and the `w`/`W` targets in sed scripts are checked as writes; sed input files, `-f` files, and `r`/`R` targets as reads. Operands with `[ ]` patterns, `~user`/`~+`, or brace expansion are rejected because Go's glob does not match them like the shell. Relative paths after a literal `cd` (also through `command`, `builtin`, or `exec`) are resolved from every directory the command may be in, up to 32 candidates.
+- Bash rules are not a security boundary around the files a command touches. Other commands (`grep -r .`, `tar`, `git show HEAD:profiles.yml`) and scripts that open files themselves can still read denied files, and a `Bash(...)` deny on top of a bare `Bash` allow covers only the forms the parser can see. GNU sed's `e` command runs arbitrary commands, so `Bash(sed:*)` is close to allowing any command on Linux. Grant narrow `Bash(...)` allow rules to Skills that read untrusted input; the allow side is what holds.
+- `.git/**` blocks writes through the file tools and redirections only. A Skill allowed to run `git` can still change `.git/config` through git itself, and a project inside a repository subdirectory has its `.git` outside the project.
 
 When changing these rules, treat them as a security boundary.
 

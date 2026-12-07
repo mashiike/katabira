@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/alecthomas/kong"
 )
@@ -39,7 +41,7 @@ type initCmd struct {
 type runCmd struct {
 	Project  string `default:"." help:"Project directory."`
 	Profiles string `help:"Profiles YAML file or directory (default: <project>/profiles.yml)."`
-	Profile  string `help:"Profile name (default: katabira.yml default_profile or main)."`
+	Profile  string `help:"Profile name (default: katabira.yml profile or main)."`
 	Resume   string `help:"Resume a run ID, reusing successful node results."`
 	Tag      string `help:"Run only nodes carrying this tag."`
 }
@@ -79,7 +81,7 @@ func (c *graphCmd) Help() string {
 }
 
 func (c *cleanCmd) Help() string {
-	return "Remove generated run artifacts under .katabira/runs/. Project configuration, nodes, reports, and other files are retained. Use --dry-run to inspect the target first."
+	return "Remove generated run artifacts under .katabira/runs/, or the run directories under KATABIRA_RUNS_DIR when it is set. Project configuration, nodes, reports, and other files are retained. Use --dry-run to inspect the target first."
 }
 
 type cliRuntime struct {
@@ -90,14 +92,14 @@ type cliRuntime struct {
 }
 
 func (c *initCmd) Run(runtime *cliRuntime) error {
-	return initProject(c.Directory, runtime.stdin, runtime.stdout)
+	return initProject(c.Directory, contextReader{ctx: runtime.ctx, r: runtime.stdin}, runtime.stdout)
 }
 
 func (c *runCmd) Run(runtime *cliRuntime) error {
-	input := runtime.stdin
+	var input io.Reader = contextReader{ctx: runtime.ctx, r: runtime.stdin}
 	if c.Resume == "" {
 		var err error
-		input, err = terminalRunInput(input, runtime.stderr)
+		input, err = terminalRunInput(runtime.stdin, input, runtime.stderr)
 		if err != nil {
 			return err
 		}
@@ -117,8 +119,41 @@ func (c *cleanCmd) Run(runtime *cliRuntime) error {
 	return cleanProject(c.Project, c.DryRun, runtime.stdout)
 }
 
-func terminalRunInput(input io.Reader, prompt io.Writer) (io.Reader, error) {
-	file, ok := input.(*os.File)
+// contextReader reads from r until ctx is done. A Read that is waiting when
+// ctx is done returns ctx.Err() at once; the underlying read keeps running in
+// the background and its data is dropped, so use it only for input that is
+// abandoned on cancellation, such as a request typed at the terminal.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	type readResult struct {
+		n   int
+		err error
+	}
+	buf := make([]byte, len(p))
+	done := make(chan readResult, 1)
+	go func() {
+		n, err := c.r.Read(buf)
+		done <- readResult{n, err}
+	}()
+	select {
+	case res := <-done:
+		return copy(p, buf[:res.n]), res.err
+	case <-c.ctx.Done():
+		return 0, c.ctx.Err()
+	}
+}
+
+// terminalRunInput prompts for one line on input when terminal is a terminal,
+// and returns input unchanged otherwise.
+func terminalRunInput(terminal, input io.Reader, prompt io.Writer) (io.Reader, error) {
+	file, ok := terminal.(*os.File)
 	if !ok {
 		return input, nil
 	}
@@ -141,7 +176,14 @@ func terminalRunInput(input io.Reader, prompt io.Writer) (io.Reader, error) {
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
-	if err := runMain(context.Background(), os.Args[1:]); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	err := runMain(ctx, os.Args[1:])
+	stop()
+	if err != nil {
 		slog.Error("katabira failed", "error", err.Error())
 		os.Exit(1)
 	}

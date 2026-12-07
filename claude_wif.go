@@ -22,7 +22,12 @@ import (
 	"google.golang.org/adk/v2/model/anthropicmodel"
 )
 
-const claudeWIFAudience = "https://api.anthropic.com"
+const (
+	claudeWIFAudience = "https://api.anthropic.com"
+	// claudeWIFRefreshTimeout bounds one token refresh: fetching the identity
+	// token and exchanging it.
+	claudeWIFRefreshTimeout = 30 * time.Second
+)
 
 // claudeWIFTokens obtains Anthropic access tokens through workload identity
 // federation and reuses each token until shortly before it expires. One value
@@ -177,6 +182,8 @@ func (tokens *claudeWIFTokens) accessToken(ctx context.Context) (string, error) 
 	if tokens.credentials != nil && tokens.credentials.ExpiresAt != nil && time.Until(*tokens.credentials.ExpiresAt) > time.Minute {
 		return tokens.credentials.AccessToken, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, claudeWIFRefreshTimeout)
+	defer cancel()
 	assertion, err := tokens.identityToken(ctx)
 	if err != nil {
 		return "", err

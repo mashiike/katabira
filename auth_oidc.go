@@ -18,9 +18,8 @@ var oidcAuthRegistration = authRegistration{
 }
 
 const (
-	oidcHTTPTimeout           = 10 * time.Second
-	oidcDiscoveryRetry        = 30 * time.Second
-	oidcDiscoveryRetrySeconds = "30"
+	oidcHTTPTimeout    = 10 * time.Second
+	oidcDiscoveryRetry = 30 * time.Second
 )
 
 // oidcRegisteredClaims are checked by the ID token verification itself, so

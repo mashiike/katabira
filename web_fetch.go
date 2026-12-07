@@ -15,7 +15,10 @@ import (
 	"golang.org/x/net/html"
 )
 
-const webFetchLimit = 256 << 10
+const (
+	webFetchLimit        = 256 << 10
+	webFetchMaxRedirects = 10
+)
 
 func validateWebURL(raw string) error {
 	u, err := url.Parse(raw)
@@ -31,9 +34,30 @@ func validateWebURL(raw string) error {
 	return nil
 }
 
+// globalUnicastPrivatePrefixes are global unicast ranges that still reach private
+// networks: shared address space (RFC 6598, used by carrier-grade NAT and
+// some cloud metadata services), benchmarking (RFC 2544), NAT64 (RFC 6052),
+// 6to4 (RFC 3056), and IPv4-compatible IPv6 addresses.
+var globalUnicastPrivatePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("::/96"),
+}
+
 func publicIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return false
+	}
+	for _, prefix := range globalUnicastPrivatePrefixes {
+		if prefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 func fetchWeb(ctx context.Context, rawURL string) (webResult, error) {
@@ -64,7 +88,10 @@ func fetchWeb(ctx context.Context, rawURL string) (webResult, error) {
 	client := &http.Client{
 		Timeout:   20 * time.Second,
 		Transport: transport,
-		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= webFetchMaxRedirects {
+				return fmt.Errorf("WebFetch stopped after %d redirects", webFetchMaxRedirects)
+			}
 			return validateWebURL(req.URL.String())
 		},
 	}

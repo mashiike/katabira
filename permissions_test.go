@@ -365,6 +365,8 @@ func TestCheckBashBareAllowsAnyCommandButDenyStillApplies(t *testing.T) {
 		"timeout 5 rm x", "timeout -s KILL 5 rm x", "nice -n 5 rm x", "nohup rm x", "exec rm x",
 		"time -p rm x", "stdbuf -o L rm x", "env -- rm x",
 		"env -S'rm x'", "env --split-string='rm x'", "env -S 'ls; rm x'", "env --weird rm x", "xargs -0 --weird rm",
+		"sh -c -- 'rm x'", "sh -o errexit -c 'rm x'", "bash --rcfile x -c 'rm x'", "bash --weird -c 'rm x'",
+		"bash -O extglob -c 'rm x'", "bash +O extglob -c 'rm x'",
 	} {
 		if err := f.policy.checkBash(command); err == nil {
 			t.Errorf("%q: deny rule was bypassed under bare Bash", command)
@@ -409,5 +411,161 @@ func mustSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckBashFileCommandsHonorDenyRules(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, "Bash", nil)
+	mustWrite(t, filepath.Join(f.project, "profiles.yml"), "profiles: {}\n")
+	mustWrite(t, filepath.Join(f.project, "katabira.yml"), "config-version: v0\n")
+	mustWrite(t, filepath.Join(f.project, "nodes", "a", "SKILL.md"), "x")
+	mustWrite(t, filepath.Join(f.project, "nodes", "a", "references", "guide.md"), "x")
+	mustWrite(t, filepath.Join(f.project, ".katabira", "runs", "r", "input.txt"), "x")
+	for _, tt := range []struct {
+		name    string
+		command string
+		ok      bool
+	}{
+		{"cat で profiles.yml を読めない", "cat profiles.yml", false},
+		{"head のオプション付きでも読めない", "head -n 5 profiles.yml", false},
+		{"tail で run の記録を読めない", "tail .katabira/runs/r/input.txt", false},
+		{"絶対パスのコマンド名でも読めない", "/bin/cat profiles.yml", false},
+		{"-- の後ろでも読めない", "cat -- profiles.yml", false},
+		{"包みの中でも読めない", "timeout 5 cat profiles.yml", false},
+		{"env の中でも読めない", "env cat profiles.yml", false},
+		{"sh -c の中でも読めない", "sh -c 'cat profiles.yml'", false},
+		{"展開されるパターンでも読めない", "cat profil*", false},
+		{"ブレース展開は拒否", "cat {profiles,x}.yml", false},
+		{"親ディレクトリ経由でも読めない", "cat nodes/../profiles.yml", false},
+		{"sed で読めない", "sed -n p profiles.yml", false},
+		{"sed --file= の値も照合", "sed --file=profiles.yml x", false},
+		{"sed -i で書けない", "sed -i s/a/b/ katabira.yml", false},
+		{"sed -i.bak で書けない", "sed -i.bak s/a/b/ katabira.yml", false},
+		{"tee で書けない", "echo x | tee nodes/a/x.md", false},
+		{"tee -a で書けない", "echo x | tee -a katabira.yml", false},
+		{"sed は読み取りなら katabira.yml を扱える", "sed s/a/b/ katabira.yml", true},
+		{"katabira.yml は読める", "cat katabira.yml", true},
+		{"Skill と同じディレクトリのファイルは読める", "cat nodes/a/references/guide.md", true},
+		{"cd した先のファイルは読める", "cd nodes/a && cat references/guide.md", true},
+		{"cd した先からの .. も照合", "cd nodes/a && cat ../../profiles.yml", false},
+		{"cd した先からの tee も照合", "cd nodes/a && echo x | tee x.md", false},
+		{"cd した先からのリダイレクトも照合", "cd nodes/a && echo x > x.md", false},
+		{"cd が効かないときの元の場所も照合", "cd nodes | cat profiles.yml", false},
+		{"行き先が分からない cd の後の相対パスは拒否", "cd - && cat x.md", false},
+		{"行き先が分からない cd の後でも絶対パスは照合できる", "cd - && cat " + filepath.Join(f.project, "katabira.yml"), true},
+		{"標準入力の - は照合しない", "cat -", true},
+		{"対象外のコマンドは照合しない", "grep x profiles.yml", true},
+		{"プロジェクト外でも禁止がなければ読める", "cat " + filepath.Join(f.outside, "x.txt"), true},
+		{"入力リダイレクトは従来どおり読めない", "cat < profiles.yml", false},
+		{"シェルと解釈が違う [!x] は拒否", "cat profiles.ym[!x]", false},
+		{"[!x] で nodes へ書けない", "echo x | tee node[!x]/a/SKILL.md", false},
+		{"~user は拒否", "cat ~root/x", false},
+		{"~+ は拒否", "cat ~+/profiles.yml", false},
+		{"command cd の後も照合", "command cd nodes/a && echo x > SKILL.md", false},
+		{"builtin cd の後も照合", "builtin cd nodes/a && cat ../../profiles.yml", false},
+		{"sed -I で書けない", "sed -I '' s/a/b/ nodes/a/SKILL.md", false},
+		{"sed -i '' は書ける", "sed -i '' s/a/b/ README.md", true},
+		{"sed の w で書けない", "sed -n 'w nodes/a/SKILL.md' README.md", false},
+		{"sed の r で読めない", "sed 'r profiles.yml' README.md", false},
+		{"sed -f のファイルも照合", "sed -f profiles.yml README.md", false},
+		{"sed のスクリプト本文はパスではない", "sed 's/profiles.yml/x/' README.md", true},
+		{"xargs の {} はブレース展開ではない", "ls | xargs -I{} cat {}", true},
+		{"bash -O の後の -c も照合", "bash -O extglob -c 'cat profiles.yml'", false},
+		{"同じ cd の繰り返しは候補が増えない", strings.Repeat("cd . && ", 40) + "cat katabira.yml", true},
+		{"異なる cd の連鎖は上限で拒否", strings.Repeat("cd a && cd b && ", 20) + "cat x", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := f.policy.checkBash(tt.command)
+			if (err == nil) != tt.ok {
+				t.Fatalf("%q: err = %v, want ok=%v", tt.command, err, tt.ok)
+			}
+		})
+	}
+}
+
+func TestShellScriptArg(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		args   []string
+		script string
+		found  bool
+		err    bool
+	}{
+		{"-c の直後", []string{"-c", "ls"}, "ls", true, false},
+		{"-- の後ろ", []string{"-c", "--", "ls"}, "ls", true, false},
+		{"-o の値を飛ばす", []string{"-o", "errexit", "-c", "ls"}, "ls", true, false},
+		{"まとめたオプション", []string{"-ec", "ls"}, "ls", true, false},
+		{"値を取る長いオプション", []string{"--rcfile", "x", "-c", "ls"}, "ls", true, false},
+		{"知らない長いオプションと -c", []string{"--weird", "-c", "ls"}, "", true, true},
+		{"-c がない", []string{"script.sh"}, "", false, false},
+		{"-c のスクリプトがない", []string{"-c"}, "", true, true},
+		{"-O の値を飛ばす", []string{"-O", "extglob", "-c", "ls"}, "ls", true, false},
+		{"知らない値付きオプションの後の -c", []string{"-X", "v", "-c", "ls"}, "", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			script, found, err := shellScriptArg(tt.args)
+			if script != tt.script || found != tt.found || (err != nil) != tt.err {
+				t.Fatalf("got (%q, %v, %v), want (%q, %v, err=%v)", script, found, err, tt.script, tt.found, tt.err)
+			}
+		})
+	}
+}
+
+func TestRunArtifactsDenyRuleCoversRunsOutsideProject(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, "Bash Read Edit", nil)
+	runs := filepath.Join(f.temp, "a[1]", ".katabira", "runs")
+	other := filepath.Join(runs, "other-run", "input.txt")
+	mustWrite(t, other, "secret")
+	mustWrite(t, filepath.Join(f.temp, "work.txt"), "x")
+	rule, err := runArtifactsDenyRule(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := newToolPolicy(f.project, f.home, []string{f.temp}, f.policy.allow, []permissionRule{rule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policy.checkRead(other); err == nil {
+		t.Error("another run's input was readable")
+	}
+	if _, err := policy.checkWrite(other); err == nil {
+		t.Error("another run's input was writable")
+	}
+	if err := policy.checkBash("cat " + other); err == nil {
+		t.Error("cat read another run's input")
+	}
+	if _, err := policy.checkRead(filepath.Join(f.temp, "work.txt")); err != nil {
+		t.Errorf("other temp files must stay readable: %v", err)
+	}
+}
+
+func TestToolPolicyProtectsSelectedProfileByIdentity(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, "Read Edit", nil)
+	profile := filepath.Join(f.temp, "custom.yml")
+	mustWrite(t, profile, "profiles: {}\n")
+	link := filepath.Join(f.temp, "link.yml")
+	if err := os.Link(profile, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.policy.protectProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.policy.checkRead(link); err == nil {
+		t.Fatal("a hard link to the selected profile was readable")
+	}
+}
+
+func TestBuiltinDenyProtectsGitDirectory(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, "Read Edit", nil)
+	if _, err := f.policy.checkWrite(".git/config"); err == nil {
+		t.Error(".git/config was writable")
+	}
+	if _, err := f.policy.checkRead(".git/config"); err != nil {
+		t.Errorf(".git/config must stay readable: %v", err)
 	}
 }

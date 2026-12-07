@@ -9,8 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestInitAndPrepareSample(t *testing.T) {
@@ -437,5 +440,63 @@ func TestSplitSkillFollowsAgentSkillsFrontmatter(t *testing.T) {
 				t.Fatalf("metadata = %v, body = %q", meta.Metadata, body)
 			}
 		})
+	}
+}
+
+func TestResumeDoesNotReadPreviousShellResult(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\n",
+		"nodes/a.sh":   "#!/bin/sh\nprintf '{\"status\":\"success\",\"output\":\"STALE\"}' > \"$KATABIRA_RESULT_FILE\"\nexit 1\n",
+	})
+	if err := runProject(context.Background(), project, strings.NewReader("request"), io.Discard); err == nil {
+		t.Fatal("initial run unexpectedly succeeded")
+	}
+	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("run directory: %v, %v", runs, err)
+	}
+	if err := os.WriteFile(filepath.Join(project, "nodes", "a.sh"), []byte("#!/bin/sh\nexit 0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	if err := runProjectWithResume(context.Background(), project, strings.NewReader(""), &output, runs[0].Name()); err == nil {
+		t.Fatalf("resume reused the previous shell result: %s", output.String())
+	}
+	if !strings.Contains(output.String(), "a: failed") {
+		t.Fatalf("resume output: %s", output.String())
+	}
+}
+
+func TestRunShellKillsChildProcessesOnCancel(t *testing.T) {
+	nodeDir := t.TempDir()
+	pidFile := filepath.Join(nodeDir, "child.pid")
+	script := "sleep 30 &\necho $! > " + pidFile + "\nwait\n"
+	if err := os.WriteFile(filepath.Join(nodeDir, "rendered.sh"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan nodeResult, 1)
+	go func() { done <- runShell(ctx, nodeDir, nodeDir, script, "") }()
+	var pid int
+	deadline := time.Now().Add(10 * time.Second)
+	for pid == 0 {
+		if data, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(data), "\n") {
+			if pid, err = strconv.Atoi(strings.TrimSpace(string(data))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	deadline = time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("child process %d survived cancellation", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

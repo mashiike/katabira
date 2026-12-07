@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	readLimitBytes   = 256 << 10
-	grepLimitLines   = 200
-	globLimitEntries = 500
-	grepFileLimit    = 4 << 20
-	bashOutputLimit  = 64 << 10
-	bashTimeout      = 120 * time.Second
-	fallbackBashPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+	readLimitBytes     = 256 << 10
+	grepLimitLines     = 200
+	globLimitEntries   = 500
+	grepFileLimit      = 4 << 20
+	grepMatchLineBytes = 2000
+	bashOutputLimit    = 64 << 10
+	bashTimeout        = 120 * time.Second
+	fallbackBashPath   = "/usr/bin:/bin:/usr/sbin:/sbin"
 )
 
 var defaultBashEnvs = []string{"PATH", "HOME", "USER", "LANG", "TMPDIR"}
@@ -45,7 +46,7 @@ type readResponse struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
-type globArgs struct {
+type expandableArgs struct {
 	Pattern string `json:"pattern"`
 	Path    string `json:"path,omitempty"`
 }
@@ -109,7 +110,7 @@ func builtinTools(policy *toolPolicy, bashEnv []string) ([]tool.Tool, error) {
 		if err := add(functiontool.New(functiontool.Config{
 			Name:        "Glob",
 			Description: "List files whose path relative to path (default: the project directory) matches a glob pattern such as **/*.md.",
-		}, func(_ agent.Context, args globArgs) (globResponse, error) {
+		}, func(_ agent.Context, args expandableArgs) (globResponse, error) {
 			return policy.glob(args)
 		})); err != nil {
 			return nil, err
@@ -153,7 +154,7 @@ func (p *toolPolicy) read(args readArgs) (readResponse, error) {
 	if err != nil {
 		return readResponse{}, err
 	}
-	f, err := os.Open(resolved)
+	f, err := openRegularFile(resolved)
 	if err != nil {
 		return readResponse{}, err
 	}
@@ -209,7 +210,7 @@ func (p *toolPolicy) walkReadable(root string, visit func(resolved, display stri
 	})
 }
 
-func (p *toolPolicy) glob(args globArgs) (globResponse, error) {
+func (p *toolPolicy) glob(args expandableArgs) (globResponse, error) {
 	pattern, err := parsePathPattern("/"+strings.TrimPrefix(args.Pattern, "/"), false)
 	if err != nil {
 		return globResponse{}, err
@@ -251,23 +252,53 @@ func (p *toolPolicy) grep(args grepArgs) (grepResponse, error) {
 	return resp, err
 }
 
+// openRegularFile opens path for reading only if it is a regular file. It
+// opens without blocking and checks the opened file, so a FIFO or device
+// cannot stall the caller and cannot be swapped in after the check.
+func openRegularFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = &fs.PathError{Op: "open", Path: path, Err: errNotRegularFile}
+	}
+	if err != nil {
+		if closeErr := f.Close(); closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+var errNotRegularFile = errors.New("not a regular file")
+
 func (p *toolPolicy) grepFile(re *regexp.Regexp, path string, resp *grepResponse) (bool, error) {
-	info, err := os.Stat(path)
+	f, err := openRegularFile(path)
+	if err != nil {
+		if isSkippableFSError(err) || errors.Is(err, errNotRegularFile) {
+			return true, nil
+		}
+		return false, err
+	}
+	var data []byte
+	info, err := f.Stat()
+	if err == nil && info.Size() <= grepFileLimit {
+		data, err = io.ReadAll(io.LimitReader(f, grepFileLimit+1))
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		if isSkippableFSError(err) {
 			return true, nil
 		}
 		return false, err
 	}
-	if info.Size() > grepFileLimit {
+	if len(data) > grepFileLimit {
 		return true, nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if isSkippableFSError(err) {
-			return true, nil
-		}
-		return false, err
 	}
 	if bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
 		return true, nil
@@ -283,7 +314,11 @@ func (p *toolPolicy) grepFile(re *regexp.Regexp, path string, resp *grepResponse
 			resp.Truncated = true
 			return false, nil
 		}
-		resp.Matches = append(resp.Matches, fmt.Sprintf("%s:%d:%s", display, line, scanner.Text()))
+		text := scanner.Text()
+		if len(text) > grepMatchLineBytes {
+			text = strings.ToValidUTF8(text[:grepMatchLineBytes], "") + "..."
+		}
+		resp.Matches = append(resp.Matches, fmt.Sprintf("%s:%d:%s", display, line, text))
 	}
 	return true, scanner.Err()
 }

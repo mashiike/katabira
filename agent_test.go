@@ -377,3 +377,52 @@ func TestRunSkillProtectsSelectedProfileFile(t *testing.T) {
 		t.Fatalf("result = %+v", got)
 	}
 }
+
+func TestRunSkillDeniesOtherRunsOutsideProject(t *testing.T) {
+	project := writeProject(t, map[string]string{"nodes/x.sh": "echo x\n"})
+	runs := t.TempDir()
+	other := filepath.Join(runs, "other-run", "input.txt")
+	if err := os.MkdirAll(filepath.Dir(other), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := parseRules([]string{"Read(/" + runs + "/**)"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := withScriptedModel(t,
+		callTool("Read", map[string]any{"path": other}),
+		func(t *testing.T, req *model.LLMRequest) *genai.Content {
+			if resp := lastToolResponse(t, req); resp["error"] == nil {
+				t.Errorf("another run's input was readable: %v", resp)
+			}
+			return finalJSON(`{"status":"success","output":"done"}`)(t, req)
+		},
+	)
+	n := &node{ID: "reader", Kind: "skill", Meta: skillMeta{Name: "reader", Description: "d"}, AllowRules: rules, Config: nodeConfig{Provider: "gemini", Model: "m"}}
+	runDir := filepath.Join(runs, "r1")
+	nodeDir := filepath.Join(runDir, "nodes", "reader")
+	if err := os.MkdirAll(nodeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := runSkill(ctx, project, runDir, nodeDir, n, "read", projectConfig{}, "go"); got.Status != "success" {
+		t.Fatalf("result = %+v", got)
+	}
+}
+
+func TestRunSkillFailsWhenRunArtifactsContainProject(t *testing.T) {
+	project := writeProject(t, map[string]string{"nodes/x.sh": "echo x\n"})
+	ctx := withScriptedModel(t)
+	n := &node{ID: "reader", Kind: "skill", Meta: skillMeta{Name: "reader", Description: "d"}, Config: nodeConfig{Provider: "gemini", Model: "m"}}
+	runDir := filepath.Join(project, "r1")
+	nodeDir := filepath.Join(runDir, "nodes", "reader")
+	if err := os.MkdirAll(nodeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	got := runSkill(ctx, project, runDir, nodeDir, n, "read", projectConfig{}, "go")
+	if got.Status != "failed" || !strings.Contains(got.Remarks, "contains the project") {
+		t.Fatalf("result = %+v", got)
+	}
+}

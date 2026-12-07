@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/kong"
 )
@@ -111,5 +113,26 @@ func TestCLIAcceptsGoRunSeparator(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "criteria (focus)") {
 		t.Fatalf("graph output = %q", output.String())
+	}
+}
+
+func TestContextReaderReturnsWhenCanceled(t *testing.T) {
+	t.Parallel()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.ReadAll(contextReader{ctx: ctx, r: pr})
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("read did not return after cancellation")
 	}
 }

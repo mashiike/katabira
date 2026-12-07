@@ -1,6 +1,6 @@
 # Katabira の確定済み設計
 
-この文書は、これまでの議論で採用した設計を記録する。実装済みという意味ではない。現行コードとの差と、まだ決めていない点は [disucussion.md](disucussion.md) に記す。
+この文書は、これまでの議論で採用した設計を記録する。実装済みという意味ではない。現行コードとの差と、まだ決めていない点は [discussion.md](discussion.md) に記す。
 
 ## 目的と実行単位
 
@@ -58,6 +58,6 @@ Skill の出力定義を `SKILL.md` 内の `json output-schema` コードフェ�
 
 ## 初期の公開面
 
-`katabira run` は入力を受けて一回実行する。`--tag` を省略すると全ノードを対象とする。`katabira serve` のエンドポイントは `katabira.yml` に複数定義でき、それぞれ `path`、`methods`、省略可能な `tag` と `input` を持つ。`input` があれば構造化 JSON 入力を必須とし、なければ自由な本文を受け取る。`methods` の既定は POST で、OPTIONS は共通に応答する。`tag` を省略すると全ノードを対象とする。すべてのエンドポイントの DAG を起動時に検証し、不成立なら `serve` は起動しない。受け付けたリクエストは 202 Accepted と実行 ID を返し、非同期で処理する。ローカルは goroutine、Lambda は Ridge と lambroutines internal extension を使う。認証、A2A エンドポイント、共有 Artifact 機構は未実装である。
+`katabira run` は入力を受けて一回実行する。`--tag` を省略すると全ノードを対象とする。`katabira serve` のエンドポイントは `katabira.yml` に複数定義でき、それぞれ `path`、`methods`、省略可能な `tag` と `input` を持つ。`input` があれば構造化 JSON 入力を必須とし、なければ自由な本文を受け取る。`methods` の既定は POST で、OPTIONS は共通に応答する。`tag` を省略すると全ノードを対象とする。すべてのエンドポイントの DAG を起動時に検証し、不成立なら `serve` は起動しない。受け付けたリクエストは 202 Accepted と実行 ID を返し、非同期で処理する。ローカルは goroutine、Lambda は Ridge と lambroutines internal extension を使う。各エンドポイントは `auth` を必須とし、`bearer`・`basic`・`oidc` のいずれかで認証する。認証なしで公開するには `type: none` を明示する。A2A エンドポイントと共有 Artifact 機構は未実装である。
 
 現在の CLI には、依存グラフを表示する `graph` と実行記録を片付ける `clean` もある。`graph` は注目ノードと深さを指定でき、表示ノードの description を示す。

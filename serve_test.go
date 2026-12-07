@@ -429,3 +429,119 @@ func TestServeListenerDropsSlowRequests(t *testing.T) {
 		t.Fatalf("slow request was accepted: %q", response)
 	}
 }
+
+func TestServeCancelsRunsOnShutdown(t *testing.T) {
+	started := filepath.Join(t.TempDir(), "started")
+	t.Setenv("KATABIRA_TEST_STARTED", started)
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n",
+		"nodes/a.sh":   "touch \"$KATABIRA_TEST_STARTED\"\nwhile true; do sleep 0.05; done\n",
+		"nodes/b.sh":   "printf '{\"status\":\"success\",\"output\":\"b\"}' > \"$KATABIRA_RESULT_FILE\"\n",
+	})
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var work sync.WaitGroup
+	handler := newWebhookHandler(serverCtx, server, nil, &work)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("POST: %d %s", w.Code, w.Body.String())
+	}
+	var accepted struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &accepted); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("node a did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	work.Wait()
+	runDir := filepath.Join(project, ".katabira", "runs", accepted.RunID)
+	var record struct {
+		Status string `json:"status"`
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, "run.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != "canceled" {
+		t.Fatalf("run.json status = %q, want canceled", record.Status)
+	}
+	var result nodeResult
+	data, err = os.ReadFile(filepath.Join(runDir, "nodes", "a", "result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "canceled" {
+		t.Fatalf("node a status = %q, want canceled", result.Status)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "nodes", "b", "result.json")); !os.IsNotExist(err) {
+		t.Fatalf("node b ran after cancellation: %v", err)
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST after shutdown: %d", w.Code)
+	}
+}
+
+func TestServeRecordsPanickingRunAsFailed(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n",
+		"nodes/a.sh":   "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
+	})
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := *server.endpoints[0].plan
+	broken.order = []string{"missing-node"}
+	server.endpoints[0].plan = &broken
+	var work sync.WaitGroup
+	handler := newWebhookHandler(context.Background(), server, nil, &work)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("POST: %d %s", w.Code, w.Body.String())
+	}
+	work.Wait()
+	var accepted struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &accepted); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(project, ".katabira", "runs", accepted.RunID, "run.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != "failed" || !strings.Contains(record.Error, "panicked") {
+		t.Fatalf("run.json = %s", data)
+	}
+}

@@ -72,3 +72,58 @@ func TestCleanProjectRejectsSymlinkedArtifactDirectories(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanProjectUsesKatabiraRunsDir(t *testing.T) {
+	project := t.TempDir()
+	runs := t.TempDir()
+	t.Setenv("KATABIRA_RUNS_DIR", runs)
+	for _, path := range []string{
+		filepath.Join(runs, "run-1", "selection.json"),
+		filepath.Join(runs, "run-2", "run.json"),
+		filepath.Join(runs, "notes", "keep.txt"),
+		filepath.Join(runs, "keep.txt"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var output bytes.Buffer
+	if err := cleanProject(project, false, &output); err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []string{"run-1", "run-2"} {
+		if _, err := os.Stat(filepath.Join(runs, removed)); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists: %v", removed, err)
+		}
+	}
+	for _, kept := range []string{filepath.Join(runs, "notes", "keep.txt"), filepath.Join(runs, "keep.txt")} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("clean removed %s: %v", kept, err)
+		}
+	}
+}
+
+func TestCleanProjectKeepsProjectWhenRunsDirIsProject(t *testing.T) {
+	project := t.TempDir()
+	t.Setenv("KATABIRA_RUNS_DIR", ".")
+	keep := filepath.Join(project, "src", "main.go")
+	if err := os.MkdirAll(filepath.Dir(keep), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keep, []byte("package main"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := cleanProject(project, false, &output); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("clean removed project files: %v", err)
+	}
+	if !strings.Contains(output.String(), "No run artifacts") {
+		t.Fatalf("output = %q", output.String())
+	}
+}

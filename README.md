@@ -6,7 +6,7 @@ katabira is a CLI that runs a workflow of LLM agent skills and shell scripts as 
 
 - Each node is a `SKILL.md` (an LLM agent) or a `*.sh` script under `nodes/`.
 - Nodes depend on each other through `{{ ref('node') }}` in their templates.
-- Tools available to a skill are declared with `allowed-tools`, following the [Agent Skills](https://agentskills.io/specification) specification.
+- Tools available to a skill are declared with `allowed-tools`, following the [Agent Skills](https://agentskills.io/specification) specification. Read and Edit deny rules also cover `cat`, `head`, `tail`, `sed`, and `tee` in Bash, as in Claude Code, but Bash rules are not a security boundary: other commands can still read denied files, so give Skills that handle untrusted input narrow `Bash(...)` rules.
 - Every run keeps its inputs, node results, and traces under `.katabira/runs/`.
 - A node can carry multiple tags; `run --tag` and webhook endpoints select nodes by tag.
 
@@ -49,7 +49,9 @@ serve:
   read-timeout: 30s   # time allowed to read a whole request, including its body
 ```
 
-Request headers must arrive within 10 seconds, and the whole request within `serve.read-timeout` (default `30s`); slower requests are dropped.
+Request headers must arrive within 10 seconds, and the whole request within `serve.read-timeout` (default `30s`); slower requests are dropped. Request bodies are limited to 10 MiB (`413` beyond that).
+
+On SIGINT or SIGTERM, `serve` stops accepting requests (`503`) and cancels the runs in progress; their `run.json` status becomes `canceled`. A second signal exits immediately.
 
 Every endpoint must declare `auth`. Values may use `env()`. Requests that fail authentication receive `401` before the body is read; OPTIONS is not authenticated.
 

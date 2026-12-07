@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -107,14 +109,14 @@ func TestFileToolsHideDeniedPaths(t *testing.T) {
 	mustWrite(t, filepath.Join(f.project, ".katabira", "runs", "r", "result.json"), "katabira\n")
 	mustWrite(t, filepath.Join(f.project, "nodes", "n.sh"), "echo katabira\n")
 
-	globbed, err := f.policy.glob(globArgs{Pattern: "**"})
+	globbed, err := f.policy.glob(expandableArgs{Pattern: "**"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"docs/a.md", "docs/sub/b.md", "nodes/n.sh"}; !slices.Equal(globbed.Paths, want) {
 		t.Fatalf("glob = %v, want %v", globbed.Paths, want)
 	}
-	globbed, err = f.policy.glob(globArgs{Pattern: "*.md", Path: "docs"})
+	globbed, err = f.policy.glob(expandableArgs{Pattern: "*.md", Path: "docs"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,5 +294,28 @@ func TestProtectedDigestDetectsProfileSymlinkTargetChange(t *testing.T) {
 	}
 	if got := diffDigest(before, after); !slices.Contains(got, rel) {
 		t.Fatalf("changed = %v", got)
+	}
+}
+
+func TestReadRejectsNonRegularFilesAndGrepTruncatesLines(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, "Read Grep", nil)
+	if err := syscall.Mkfifo(filepath.Join(f.project, "pipe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(f.project, "long.txt"), "katabira"+strings.Repeat("x", grepMatchLineBytes*2)+"\n")
+	if _, err := f.policy.read(readArgs{Path: "pipe"}); !errors.Is(err, errNotRegularFile) {
+		t.Fatalf("Read of a FIFO: err = %v", err)
+	}
+	var direct grepResponse
+	if more, err := f.policy.grepFile(regexp.MustCompile("x"), filepath.Join(f.project, "pipe"), &direct); !more || err != nil {
+		t.Fatalf("grepFile on a FIFO = %v, %v", more, err)
+	}
+	got, err := f.policy.grep(grepArgs{Pattern: "katabira"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Matches) != 1 || len(got.Matches[0]) > len("long.txt:1:")+grepMatchLineBytes+len("...") {
+		t.Fatalf("matches = %q", got.Matches)
 	}
 }
