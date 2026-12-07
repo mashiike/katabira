@@ -1079,10 +1079,10 @@ type pathCandidate struct {
 // each must pass: Read for files read, Read and Edit for files written. Option
 // values other than sed's are included; a value that names no denied file
 // passes, so they need no parsing.
-func commandPathCandidates(c simpleCommand) []pathCandidate {
+func commandPathCandidates(c simpleCommand) ([]pathCandidate, error) {
 	name := path.Base(c.argv[0])
 	if !pathCheckedCommands[name] {
-		return nil
+		return nil, nil
 	}
 	if name == "sed" {
 		return sedPathCandidates(c.argv[1:], c.expandableArgs[1:])
@@ -1109,46 +1109,84 @@ func commandPathCandidates(c simpleCommand) []pathCandidate {
 		}
 		candidates = append(candidates, pathCandidate{arg: arg, expandable: c.expandableArgs[i], denyTools: denyTools})
 	}
-	return candidates
+	return candidates, nil
+}
+
+// sedLongOptions maps each GNU sed long option to whether it takes a value
+// as the next argument when none is given with "=". --in-place takes its
+// suffix only with "=".
+var sedLongOptions = map[string]bool{
+	"--debug": false, "--expression": true, "--file": true, "--follow-symlinks": false,
+	"--help": false, "--in-place": false, "--line-length": true, "--null-data": false,
+	"--posix": false, "--quiet": false, "--regexp-extended": false, "--sandbox": false,
+	"--separate": false, "--silent": false, "--unbuffered": false, "--version": false,
+	"--zero-terminated": false,
+}
+
+// sedLongOption returns the full name of a GNU sed long option written as
+// arg, which may be a unique prefix as getopt_long accepts.
+func sedLongOption(arg string) (string, error) {
+	if _, ok := sedLongOptions[arg]; ok {
+		return arg, nil
+	}
+	var matches []string
+	for name := range sedLongOptions {
+		if strings.HasPrefix(name, arg) {
+			matches = append(matches, name)
+		}
+	}
+	if len(matches) != 1 {
+		return "", fmt.Errorf("sed option %q is unknown or ambiguous", arg)
+	}
+	return matches[0], nil
 }
 
 // sedPathCandidates returns the files a sed call reads or writes: its input
 // files (written too with -i or -I), its -f script files, and the targets of
-// the r, R, w, and W commands inside its scripts. Script text itself is not
-// treated as a path.
-func sedPathCandidates(args []string, expandable []bool) []pathCandidate {
+// the r, R, w, and W commands inside its scripts. GNU and BSD sed read some
+// options differently (-i and -I take the next argument as a suffix in BSD,
+// -l takes a value only in GNU), so an argument whose role differs between
+// them is also scanned as a script. A long option that is not a GNU sed
+// option or a unique prefix of one is an error.
+func sedPathCandidates(args []string, expandable []bool) ([]pathCandidate, error) {
 	var scripts, files []pathCandidate
-	inPlace, scriptGiven, options := false, false, true
+	inPlace, scriptGiven, options, ambiguous := false, false, true, false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case options && arg == "--":
 			options = false
 		case options && strings.HasPrefix(arg, "--"):
-			name, value, hasValue := strings.Cut(arg, "=")
-			switch {
-			case strings.HasPrefix(name, "--in-place"):
+			written, value, hasValue := strings.Cut(arg, "=")
+			name, err := sedLongOption(written)
+			if err != nil {
+				return nil, err
+			}
+			if !hasValue && sedLongOptions[name] && i+1 < len(args) {
+				i++
+				value, hasValue = args[i], true
+			}
+			switch name {
+			case "--in-place":
 				inPlace = true
-			case name == "--expression" || name == "--file":
-				if !hasValue && i+1 < len(args) {
-					i++
-					value = args[i]
-				}
+			case "--expression":
 				scriptGiven = true
-				if name == "--expression" {
-					scripts = append(scripts, pathCandidate{arg: value})
-				} else {
-					files = append(files, pathCandidate{arg: value, denyTools: readDenyTools})
-				}
+				scripts = append(scripts, pathCandidate{arg: value})
+			case "--file":
+				scriptGiven = true
+				files = append(files, pathCandidate{arg: value, denyTools: readDenyTools})
 			}
 		case options && len(arg) > 1 && arg[0] == '-':
 			for j := 1; j < len(arg); j++ {
 				ch := arg[j]
 				if ch == 'i' || ch == 'I' {
 					inPlace = true
+					if j+1 == len(arg) {
+						ambiguous = true
+					}
 					break
 				}
-				if ch != 'e' && ch != 'f' {
+				if ch != 'e' && ch != 'f' && ch != 'l' {
 					continue
 				}
 				value := arg[j+1:]
@@ -1156,11 +1194,16 @@ func sedPathCandidates(args []string, expandable []bool) []pathCandidate {
 					i++
 					value = args[i]
 				}
-				scriptGiven = true
-				if ch == 'e' {
+				switch ch {
+				case 'e':
+					scriptGiven = true
 					scripts = append(scripts, pathCandidate{arg: value})
-				} else {
+				case 'f':
+					scriptGiven = true
 					files = append(files, pathCandidate{arg: value, denyTools: readDenyTools})
+				case 'l':
+					scripts = append(scripts, pathCandidate{arg: value})
+					ambiguous = true
 				}
 				break
 			}
@@ -1180,6 +1223,9 @@ func sedPathCandidates(args []string, expandable []bool) []pathCandidate {
 		if f.arg == "" || f.arg == "-" {
 			continue
 		}
+		if ambiguous {
+			scripts = append(scripts, f)
+		}
 		if f.denyTools == nil {
 			f.denyTools = inputTools
 		}
@@ -1188,7 +1234,7 @@ func sedPathCandidates(args []string, expandable []bool) []pathCandidate {
 	for _, s := range scripts {
 		candidates = append(candidates, sedScriptFileTargets(s.arg)...)
 	}
-	return candidates
+	return candidates, nil
 }
 
 var sedFileCommand = regexp.MustCompile(`([rRwW])[ \t]*([^\n;}]+)`)
@@ -1214,7 +1260,11 @@ func sedScriptFileTargets(script string) []pathCandidate {
 }
 
 func (p *toolPolicy) checkFileCommand(dirs []string, c simpleCommand) error {
-	for _, candidate := range commandPathCandidates(c) {
+	candidates, err := commandPathCandidates(c)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
 		if err := p.checkPathCandidate(dirs, path.Base(c.argv[0]), candidate); err != nil {
 			return err
 		}
