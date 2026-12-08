@@ -1,0 +1,75 @@
+syntax = "proto3";
+
+package katabira.plugin.v1;
+
+option go_package = "github.com/mashiike/katabira/pkg/katabiraplugin/pluginpb";
+
+// Provider is an LLM provider served by a plugin. katabira calls Configure
+// once after starting the plugin and then calls the other methods
+// concurrently.
+service Provider {
+  // Configure receives the plugin's profiles.yml entry and reports the
+  // optional methods the plugin serves. A second call fails.
+  rpc Configure(ConfigureRequest) returns (ConfigureResponse);
+  // GenerateContent answers one model request.
+  rpc GenerateContent(GenerateContentRequest) returns (stream GenerateContentResponse);
+  // WebSearch serves the WebSearch tool. Optional: a plugin that does not
+  // serve it returns UNIMPLEMENTED and reports web_search false.
+  rpc WebSearch(WebSearchRequest) returns (WebResult);
+  // WebFetch serves the WebFetch tool. Optional, like WebSearch; without it
+  // katabira fetches pages itself.
+  rpc WebFetch(WebFetchRequest) returns (WebResult);
+}
+
+// ConfigureRequest carries the plugin's profiles.yml entry, with every env()
+// already rendered, as a JSON object. Scalars written without quotes keep
+// their text: a value is a JSON number or boolean only when its YAML text is
+// exactly that JSON value, and a string otherwise.
+message ConfigureRequest {
+  bytes settings_json = 1;
+}
+
+// ConfigureResponse tells katabira which optional methods the plugin serves.
+message ConfigureResponse {
+  bool web_search = 1;
+  bool web_fetch = 2;
+}
+
+// GenerateContentRequest carries a google.golang.org/adk model.LLMRequest as
+// JSON. Its Tools field is not serialized; function declarations are in
+// Config.
+message GenerateContentRequest {
+  string model = 1;
+  bytes request_json = 2;
+  bool stream = 3;
+}
+
+// GenerateContentResponse carries one model.LLMResponse as JSON.
+message GenerateContentResponse {
+  bytes response_json = 1;
+}
+
+// WebSearchRequest is a WebSearch query for a model.
+message WebSearchRequest {
+  string model = 1;
+  string query = 2;
+}
+
+// WebFetchRequest is a page a model asks the WebFetch tool to read.
+message WebFetchRequest {
+  string model = 1;
+  string url = 2;
+}
+
+// WebSource is a page a WebResult is based on.
+message WebSource {
+  string url = 1;
+  string title = 2;
+}
+
+// WebResult is the answer of WebSearch or WebFetch: text for the model and
+// the pages it came from.
+message WebResult {
+  string content = 1;
+  repeated WebSource sources = 2;
+}

@@ -39,6 +39,7 @@ type projectConfig struct {
 	Permissions struct {
 		Deny []string `yaml:"deny"`
 	} `yaml:"permissions"`
+	Plugins pluginsConfig `yaml:"plugins"`
 
 	denyRules []permissionRule
 }
@@ -365,6 +366,27 @@ func parseProjectConfig(data []byte) (projectConfig, error) {
 		return projectConfig{}, fmt.Errorf("permissions.deny: %w", err)
 	}
 	cfg.denyRules = rules
+	if err := cfg.Plugins.validate(); err != nil {
+		return projectConfig{}, err
+	}
+	return cfg, nil
+}
+
+// loadProjectConfig reads and validates katabira.yml (or katabira.yaml) of
+// project.
+func loadProjectConfig(project string) (projectConfig, error) {
+	configPath, err := resolveYAMLPath(project, "katabira")
+	if err != nil {
+		return projectConfig{}, err
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return projectConfig{}, err
+	}
+	cfg, err := parseProjectConfig(data)
+	if err != nil {
+		return projectConfig{}, fmt.Errorf("%s: %w", filepath.Base(configPath), err)
+	}
 	return cfg, nil
 }
 
@@ -409,34 +431,32 @@ func runProjectWithTag(ctx context.Context, project string, input io.Reader, std
 	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
 		return fmt.Errorf("invalid run ID %q", runID)
 	}
-	plan, err := prepareProject(ctx, project, profilesPath, profileName, tag, runID)
+	plan, err := prepareProject(ctx, project, profilesPath, profileName, tag, runID, false)
 	if err != nil {
 		return err
 	}
+	defer plan.profile.closeProviders()
 	return runPreparedProject(ctx, plan, input, stdout, resumeID, runID)
 }
 
-func prepareProject(ctx context.Context, project, profilesPath, profileName, tag, runID string) (*preparedProject, error) {
+// prepareProject loads the project and builds the providers of the selected
+// nodes, starting their plugins. serving is true for serve, which refuses
+// local plugins. The caller stops started plugins with
+// plan.profile.closeProviders.
+func prepareProject(ctx context.Context, project, profilesPath, profileName, tag, runID string, serving bool) (*preparedProject, error) {
 	project, err := filepath.Abs(project)
 	if err != nil {
 		return nil, err
 	}
-	configPath, err := resolveYAMLPath(project, "katabira")
+	cfg, err := loadProjectConfig(project)
 	if err != nil {
 		return nil, err
-	}
-	configData, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := parseProjectConfig(configData)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(configPath), err)
 	}
 	profile, err := loadSelectedProfile(project, profilesPath, profileName, cfg.Profile)
 	if err != nil {
 		return nil, err
 	}
+	profile.pluginLaunch = pluginLaunch{project: project, plugins: cfg.Plugins, serving: serving}
 	runDir := runDirectory(project, runID)
 	nodes, err := discover(project)
 	if err != nil {
@@ -475,6 +495,7 @@ func prepareProject(ctx context.Context, project, profilesPath, profileName, tag
 	}
 	slices.Sort(providers)
 	if err := profile.buildProviders(ctx, providers); err != nil {
+		profile.closeProviders()
 		return nil, err
 	}
 	order, _ := topoOrder(nodes)

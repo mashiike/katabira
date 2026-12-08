@@ -142,14 +142,14 @@ func TestPrepareProjectBuildsOnlySelectedSkillProviders(t *testing.T) {
 		"nodes/b/SKILL.md": "---\nname: b\ndescription: d\n---\nb\n",
 		"nodes/c.sh":       "echo c\n",
 	})
-	plan, err := prepareProject(t.Context(), project, "", "", "one", "r1")
+	plan, err := prepareProject(t.Context(), project, "", "", "one", "r1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := plan.profile.builtProvider("alpha"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareProject(t.Context(), project, "", "", "", "r2"); err == nil || !strings.Contains(err.Error(), "beta has no credentials") {
+	if _, err := prepareProject(t.Context(), project, "", "", "", "r2", false); err == nil || !strings.Contains(err.Error(), "beta has no credentials") {
 		t.Fatalf("all nodes: %v", err)
 	}
 }

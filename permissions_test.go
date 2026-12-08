@@ -531,7 +531,7 @@ func TestRunArtifactsDenyRuleCoversRunsOutsideProject(t *testing.T) {
 	other := filepath.Join(runs, "other-run", "input.txt")
 	mustWrite(t, other, "secret")
 	mustWrite(t, filepath.Join(f.temp, "work.txt"), "x")
-	rule, err := runArtifactsDenyRule(runs)
+	rule, err := directoryDenyRule("Read", runs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,5 +578,48 @@ func TestBuiltinDenyProtectsGitDirectory(t *testing.T) {
 	}
 	if _, err := f.policy.checkRead(".git/config"); err != nil {
 		t.Errorf(".git/config must stay readable: %v", err)
+	}
+}
+
+func TestToolPolicyProtectsPlugins(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, "Bash Read Write Edit", nil)
+	plugins := pluginsConfig{InstallPath: "vendor/plugins", Packages: []pluginDeclaration{{Name: "mydev", Local: "dev/mydev"}}}
+	rules, err := plugins.executableDenyRules(f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := newToolPolicy(f.project, f.home, []string{f.temp}, f.policy.allow, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(f.project, "katabira.lock")
+	installed := filepath.Join(f.project, "vendor", "plugins", "gateway", "v1", "linux_arm64", "katabira-plugin-gateway")
+	defaultInstalled := filepath.Join(f.project, ".katabira", "plugins", "gateway", "v1", "linux_arm64", "katabira-plugin-gateway")
+	local := filepath.Join(f.project, "dev", "mydev", "katabira-plugin-mydev")
+	for _, path := range []string{lock, installed, defaultInstalled, local} {
+		mustWrite(t, path, "x")
+	}
+	for _, path := range []string{lock, installed, defaultInstalled, local} {
+		if _, err := policy.checkWrite(path); err == nil {
+			t.Errorf("%s was writable with the file tools", path)
+		}
+		if err := policy.checkBash("echo x > " + path); err == nil {
+			t.Errorf("%s was writable with a redirection", path)
+		}
+		if err := policy.checkBash("tee " + path); err == nil {
+			t.Errorf("%s was writable with tee", path)
+		}
+	}
+	for _, path := range []string{installed, defaultInstalled} {
+		if _, err := policy.checkRead(path); err == nil {
+			t.Errorf("installed plugin %s was readable", path)
+		}
+	}
+	if _, err := policy.checkRead(lock); err != nil {
+		t.Errorf("katabira.lock must stay readable: %v", err)
+	}
+	if _, err := policy.checkWrite(filepath.Join(f.project, "dev", "notes.txt")); err != nil {
+		t.Errorf("files next to the local plugin directory must stay writable: %v", err)
 	}
 }

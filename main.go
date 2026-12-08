@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/alecthomas/kong"
+	"github.com/hashicorp/go-plugin"
 )
 
 type cli struct {
@@ -20,6 +21,7 @@ type cli struct {
 	Serve serveCmd `cmd:"" help:"Serve webhook endpoints asynchronously."`
 	Graph graphCmd `cmd:"" help:"Draw the workflow dependency graph."`
 	Clean cleanCmd `cmd:"" help:"Remove generated run artifacts."`
+	Deps  depsCmd  `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
 }
 
 const cliDescription = `Run a project workflow of agent skills and shell nodes.
@@ -62,6 +64,20 @@ type graphCmd struct {
 type cleanCmd struct {
 	Project string `default:"." help:"Project directory."`
 	DryRun  bool   `help:"Show what would be removed without deleting it."`
+}
+
+type depsCmd struct {
+	Project  string   `default:"." help:"Project directory."`
+	Platform []string `help:"Platform to install, such as linux/arm64 (repeatable; default: this machine)."`
+	Update   []string `help:"Plugin to resolve again even if katabira.lock has it (repeatable)."`
+}
+
+func (c *depsCmd) Help() string {
+	return "Resolve the plugins in katabira.yml into katabira.lock and install their executables under plugins.install-path. Plugins already in katabira.lock are downloaded exactly as locked; use --update to accept a new release of the same version. Use --platform to install executables for another platform, such as linux/arm64 for AWS Lambda. A private repository needs GH_TOKEN, GITHUB_TOKEN, or gh auth login."
+}
+
+func (c *depsCmd) Run(runtime *cliRuntime) error {
+	return resolveAndInstallPlugins(runtime.ctx, c.Project, newDepsOptions(c.Platform, c.Update), runtime.stdout)
 }
 
 func (c *initCmd) Help() string {
@@ -183,6 +199,7 @@ func main() {
 	}()
 	err := runMain(ctx, os.Args[1:])
 	stop()
+	plugin.CleanupClients()
 	if err != nil {
 		slog.Error("katabira failed", "error", err.Error())
 		os.Exit(1)

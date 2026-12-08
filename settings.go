@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 
 	"gopkg.in/yaml.v3"
@@ -62,6 +63,62 @@ func renderSettingsNode(node *yaml.Node, keyPath string) (*yaml.Node, error) {
 		}
 	}
 	return &out, nil
+}
+
+// encodeJSON returns the settings as JSON for a plugin. Scalars keep their
+// text: an unquoted scalar becomes a JSON number, boolean, or null only when
+// its text is exactly that JSON value, so 1.10 stays 1.10 and 012345 becomes
+// the string "012345" rather than an octal number.
+func (s renderedSettings) encodeJSON() ([]byte, error) {
+	value, err := settingsJSONValue(s.entry)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(value)
+}
+
+func settingsJSONValue(node *yaml.Node) (any, error) {
+	switch node.Kind {
+	case yaml.DocumentNode:
+		if len(node.Content) == 0 {
+			return map[string]any{}, nil
+		}
+		return settingsJSONValue(node.Content[0])
+	case yaml.MappingNode:
+		object := make(map[string]any, len(node.Content)/2)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			value, err := settingsJSONValue(node.Content[i+1])
+			if err != nil {
+				return nil, err
+			}
+			object[node.Content[i].Value] = value
+		}
+		return object, nil
+	case yaml.SequenceNode:
+		array := make([]any, 0, len(node.Content))
+		for _, item := range node.Content {
+			value, err := settingsJSONValue(item)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, value)
+		}
+		return array, nil
+	case yaml.ScalarNode:
+		if node.Style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle|yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+			return node.Value, nil
+		}
+		switch node.ShortTag() {
+		case "!!null":
+			return nil, nil
+		case "!!bool", "!!int", "!!float":
+			if json.Valid([]byte(node.Value)) {
+				return json.RawMessage(node.Value), nil
+			}
+		}
+		return node.Value, nil
+	}
+	return nil, fmt.Errorf("unsupported YAML node kind %d in settings", node.Kind)
 }
 
 // Decode reads the settings into out and rejects keys that out does not have.

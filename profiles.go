@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +37,7 @@ type selectedProfile struct {
 	Path           string
 	Config         executionProfile
 	builtProviders map[string]provider
+	pluginLaunch   pluginLaunch
 }
 
 const builtinProfileName = "built-in"
@@ -112,11 +115,16 @@ func loadSelectedProfile(project, path, name, defaultName string) (*selectedProf
 	return &selectedProfile{Name: name, Path: absolutePath, Config: profile}, nil
 }
 
-// configuredProvider returns the registration of the named provider and its settings in the profile.
+// configuredProvider returns the registration of the named provider, a
+// built-in one or a plugin declared in katabira.yml, and its settings in the
+// profile.
 func (p *selectedProfile) configuredProvider(name string) (providerRegistration, *yaml.Node, error) {
 	registration, ok := lookupRegistration(name)
 	if !ok {
-		return providerRegistration{}, nil, fmt.Errorf("unsupported provider %q (choose %s)", name, strings.Join(providerNames(), ", "))
+		registration, ok = p.pluginLaunch.registration(name)
+	}
+	if !ok {
+		return providerRegistration{}, nil, fmt.Errorf("unsupported provider %q (choose %s, or declare a plugin in katabira.yml)", name, strings.Join(providerNames(), ", "))
 	}
 	var found *yaml.Node
 	for key, value := range p.Config.Providers {
@@ -159,6 +167,20 @@ func (p *selectedProfile) buildProviders(ctx context.Context, names []string) er
 		p.builtProviders[canonical] = built
 	}
 	return nil
+}
+
+// closeProviders stops the built providers that hold resources, such as
+// plugin processes.
+func (p *selectedProfile) closeProviders() {
+	for name, built := range p.builtProviders {
+		closer, ok := built.(io.Closer)
+		if !ok {
+			continue
+		}
+		if err := closer.Close(); err != nil {
+			slog.Warn("cannot stop provider", "provider", name, "error", err)
+		}
+	}
 }
 
 // builtProvider returns the provider buildProviders built for name.

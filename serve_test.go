@@ -45,7 +45,7 @@ func TestSampleEndpointsBuildTwoModelDAGs(t *testing.T) {
 			t.Errorf("%s: synthesis deps = %v", ep.config.Tag, ep.plan.nodes["synthesis"].Deps)
 		}
 	}
-	all, err := prepareProject(t.Context(), project, "", "", "", "all")
+	all, err := prepareProject(t.Context(), project, "", "", "", "all", false)
 	if err != nil {
 		t.Fatal(err)
 	}

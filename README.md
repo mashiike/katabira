@@ -47,12 +47,14 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
 | `katabira serve` | Serve the webhook endpoints in `katabira.yml`. Flags: `--project`, `--listen` (default `127.0.0.1:8080`), `--profiles`, `--profile`. |
 | `katabira graph [node]` | Draw the dependency graph, optionally around one node (`--depth`, default 2). |
 | `katabira clean` | Remove run artifacts. `--dry-run` shows what would be removed. |
+| `katabira deps` | Download the plugins declared in `katabira.yml` and update `katabira.lock`. Flags: `--project`, `--platform <os>/<arch>` (repeatable), `--update <plugin>` (repeatable). |
 
 ## Project layout
 
 ```
 my-project/
 ├── katabira.yml      # project config
+├── katabira.lock     # plugin versions and checksums, written by katabira deps
 ├── profiles.yml      # provider credentials and defaults
 └── nodes/
     └── sample/
@@ -159,6 +161,76 @@ profiles:
 
 Profile values may use `env()` only. When the project has no `profiles.yml` and no profile is named by `--profiles`, `--profile`, or `katabira.yml`, a built-in profile configures every provider with the same settings `katabira init` writes, reading API keys from `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY`. Only the providers used by the selected Skill nodes are built, before any node runs, so a bad credential stops the run early.
 
+## Plugins
+
+A plugin adds a provider that katabira does not have built in. It is an executable named `katabira-plugin-<name>` that katabira starts with [hashicorp/go-plugin](https://github.com/hashicorp/go-plugin) and calls over gRPC.
+
+### Declaring and installing plugins
+
+```yaml
+plugins:
+  install-path: .katabira/plugins   # default
+  packages:
+    - name: gateway
+      source: github.com/acme/katabira-plugin-gateway
+      version: v1.2.0               # a release tag; ranges are not supported
+    - name: mydev
+      local: dev/mydev              # runs dev/mydev/katabira-plugin-mydev
+```
+
+`katabira deps` resolves the declared plugins into `katabira.lock` and installs their executables under `install-path`:
+
+- For a plugin not yet in `katabira.lock`, it reads the release's checksum file and records the sha256 of the asset of every platform. It trusts that file the first time, like aqua and Terraform.
+- It downloads the assets of this machine's platform, or of each `--platform` (for example `--platform linux/arm64` when packaging for AWS Lambda from a Mac), and checks them against `katabira.lock`. A release that was replaced after locking fails; `--update <name>` accepts it.
+- A plugin already locked and installed is not downloaded again, so `katabira deps` needs no network then.
+- Private repositories need a token that can read the repository contents, taken from `GH_TOKEN`, `GITHUB_TOKEN`, or the GitHub CLI login. Only `katabira deps` uses it; `run` and `serve` never contact GitHub.
+
+Commit `katabira.lock`. `.katabira/` is not committed, so run `katabira deps` after a checkout and in CI.
+
+`run` and `serve` start a plugin only when `katabira.lock` matches the `plugins` section of `katabira.yml` and the executable for this platform is installed; otherwise they tell you to run `katabira deps`.
+
+`local` plugins are for developing a plugin. Build the executable into the directory yourself. `katabira.lock` records only the directory, katabira logs a warning each time it starts one, and `serve` refuses to start them.
+
+### Using a plugin
+
+A plugin's name is used like a built-in provider name. Its `profiles.yml` entry is sent to the plugin as JSON after `env()` is rendered, so that is where credentials go. An unquoted value becomes a JSON number or boolean only when its text is exactly that JSON value; otherwise it stays a string, so `012345` arrives as `"012345"`:
+
+```yaml
+profiles:
+  main:
+    default: {provider: gateway, model: my-model}
+    providers:
+      gateway:
+        api_key: "{{ env('GATEWAY_API_KEY') }}"
+```
+
+A plugin starts with only `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, and `TMPDIR` from katabira's environment, the same set the Bash tool gets. The plugin's process is stopped when the run ends or `serve` stops. Under `serve`, every request to an endpoint shares one plugin process; a panic in the plugin fails only that call, but if the process exits, the endpoint's runs fail until `serve` is restarted.
+
+### Writing a plugin
+
+In Go, use `github.com/mashiike/katabira/pkg/katabiraplugin`: implement `Provider` (`Configure`, and `GenerateContent` with the signature of ADK's `model.LLM`), optionally `WebSearcher` and `WebFetcher`, and call `katabiraplugin.ServeProvider` from `main`. [`cmd/katabira-plugin-echo`](cmd/katabira-plugin-echo/main.go) is a working example that needs no API key. Other languages implement the gRPC service in [`katabira_plugin_v1.proto`](pkg/katabiraplugin/pluginpb/katabira_plugin_v1.proto) with go-plugin's handshake (`katabiraplugin.Handshake`).
+
+A release that `katabira deps` can install has:
+
+- one `.tar.gz` per platform whose name ends in `_<GOOS>_<GOARCH>.tar.gz`, such as `gateway_v1.2.0_linux_arm64.tar.gz`, with the executable `katabira-plugin-<name>` at the archive root;
+- one checksum file named `checksums.txt` or `*_checksums.txt`, in `sha256sum` format.
+
+A GoReleaser configuration that produces this:
+
+```yaml
+version: 2
+builds:
+  - binary: katabira-plugin-gateway
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+checksum:
+  name_template: checksums.txt
+```
+
 ## How a run works
 
 1. Read the request. With `--tag NAME`, select only nodes carrying that tag; otherwise select every node.
@@ -224,10 +296,10 @@ allowed-tools: Read Grep Edit(reports/**) Bash(git status) Bash(jq:*) WebSearch
 ```
 
 - File tools work in the project directory and the temp directories; `Read(//abs/path/**)` or `Read(~/path/**)` opens other places.
-- These are always denied, whatever the rules say: editing `katabira.yml`, `nodes/**`, `.mcp.json`, and `.git/**`; reading `profiles.yml`, `.katabira/**`, the run artifacts directory, and the selected profile file. Add more in `permissions.deny`.
+- These are always denied, whatever the rules say: editing `katabira.yml`, `katabira.lock`, `nodes/**`, `.mcp.json`, `.git/**`, and every `local` plugin directory; reading `profiles.yml`, `.katabira/**`, the run artifacts directory, the plugin `install-path`, and the selected profile file. Add more in `permissions.deny`.
 - A Skill node that changes a protected file fails, and the run stops.
 - Bash accepts only plain commands joined by `&&`, `||`, `;`, and `|`. Deny rules apply to redirection targets and to the file operands of `cat`, `head`, `tail`, `sed`, and `tee`, as in Claude Code.
-- Bash rules are not a security boundary around files: other commands (`grep -r .`, `tar`, scripts) can still read denied files, and GNU sed's `e` command runs any command. Give Skills that read untrusted input narrow `Bash(...)` rules, or none.
+- Bash rules are not a security boundary around files: other commands (`grep -r .`, `tar`, scripts) can still read denied files, and GNU sed's `e` command runs any command. Commands such as `cp` can also replace a shell node, which katabira later runs with its full environment, or a plugin executable, which receives the plugin's `profiles.yml` entry. Give Skills that read untrusted input narrow `Bash(...)` rules, or none.
 - The Bash tool sees only `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, and the variables listed in `bash-envs`.
 - `WebFetch` refuses private, loopback, link-local, and carrier-grade NAT addresses.
 
@@ -338,6 +410,8 @@ The issuer is discovered on the first request. Until discovery succeeds the endp
 
 On Lambda, `serve` accepts HTTP events through [Ridge](https://github.com/fujiwara/ridge) and keeps async runs going after the 202 response with [lambroutines](https://github.com/mashiike/lambroutines). A sync run executes inside the invocation, so a run longer than the function timeout ends without a response. Each execution environment takes the next request only after its runs finish, so limit total concurrency with the function's reserved concurrency rather than `max-concurrent-runs`.
 
+Plugins run on Lambda as child processes of `serve`. Run `katabira deps --platform linux/arm64` (or `linux/amd64`) before packaging, and put the project with its `install-path` and `katabira.lock` in the function's .zip. You may leave out the `<os>_<arch>` directories of other platforms, but keep the function's directory whole: `serve` refuses an executable without the `.verified` file that `katabira deps` writes next to it. Local plugins cannot be used there.
+
 Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the execution environment. Set `KATABIRA_RUNS_DIR` to another writable directory if they must last; it must not contain the project.
 
 ## Run artifacts
@@ -361,6 +435,8 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 - A run whose process is killed (SIGKILL, a Lambda timeout) keeps `run.json` at `accepted`.
 - There is no HTTP API for run status; read `run.json`.
 - MCP servers are not supported yet.
+- `katabira deps` installs plugins only from GitHub Releases on github.com, by exact version, for Linux, macOS, and FreeBSD.
+- A plugin built with `pkg/katabiraplugin` exits when katabira is killed with SIGKILL. A plugin written another way keeps running after that unless it watches for its parent itself.
 
 ## License
 

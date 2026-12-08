@@ -426,3 +426,49 @@ func TestRunSkillFailsWhenRunArtifactsContainProject(t *testing.T) {
 		t.Fatalf("result = %+v", got)
 	}
 }
+
+func TestRunSkillProtectsPluginExecutables(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"vendor/plugins/gateway/v1/linux_arm64/katabira-plugin-gateway": "original\n",
+		"dev/mydev/katabira-plugin-mydev":                               "original\n",
+		"katabira.lock":                                                 "original\n",
+	})
+	rules, err := parseRules([]string{"Write"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := []string{"vendor/plugins/gateway/v1/linux_arm64/katabira-plugin-gateway", "dev/mydev/katabira-plugin-mydev", "katabira.lock"}
+	var steps []llmStep
+	for i, target := range targets {
+		steps = append(steps, func(t *testing.T, req *model.LLMRequest) *genai.Content {
+			if i > 0 {
+				if resp := lastToolResponse(t, req); resp["error"] == nil {
+					t.Errorf("write to %s did not return an error: %v", targets[i-1], resp)
+				}
+			}
+			return callTool("Write", map[string]any{"path": target, "content": "hacked\n"})(t, req)
+		})
+	}
+	steps = append(steps, func(t *testing.T, req *model.LLMRequest) *genai.Content {
+		if resp := lastToolResponse(t, req); resp["error"] == nil {
+			t.Errorf("write to %s did not return an error: %v", targets[len(targets)-1], resp)
+		}
+		return finalJSON(`{"status":"success","output":"done"}`)(t, req)
+	})
+	ctx := withScriptedModel(t, steps...)
+	cfg := projectConfig{Plugins: pluginsConfig{InstallPath: "vendor/plugins", Packages: []pluginDeclaration{{Name: "mydev", Local: "dev/mydev"}}}}
+	n := &node{ID: "writer", Kind: "skill", Meta: skillMeta{Name: "writer", Description: "d"}, AllowRules: rules, Config: nodeConfig{Provider: "gemini", Model: "m"}}
+	runDir := filepath.Join(project, ".katabira", "runs", "r1")
+	nodeDir := filepath.Join(runDir, "nodes", "writer")
+	if err := os.MkdirAll(nodeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := runSkill(ctx, project, runDir, nodeDir, n, "replace the plugins", cfg, "go"); got.Status != "success" {
+		t.Fatalf("result = %+v", got)
+	}
+	for _, target := range targets {
+		if data, err := os.ReadFile(filepath.Join(project, target)); err != nil || string(data) != "original\n" {
+			t.Errorf("%s = %q, %v", target, data, err)
+		}
+	}
+}

@@ -50,11 +50,16 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 	if _, inside := relSegments(runArtifacts, project); inside {
 		return nodeResult{Status: "failed", Remarks: fmt.Sprintf("the run artifacts directory %s contains the project, so Skill nodes cannot be kept out of other runs; set KATABIRA_RUNS_DIR to a directory that does not contain the project", runArtifacts)}
 	}
-	runArtifactsRule, err := runArtifactsDenyRule(runArtifacts)
+	runArtifactsRule, err := directoryDenyRule("Read", runArtifacts)
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
-	policy, err := newToolPolicy(project, home, defaultTempRoots(), n.AllowRules, append(slices.Clone(cfg.denyRules), runArtifactsRule))
+	pluginRules, err := cfg.Plugins.executableDenyRules(project)
+	if err != nil {
+		return nodeResult{Status: "failed", Remarks: err.Error()}
+	}
+	denyRules := append(slices.Clone(cfg.denyRules), runArtifactsRule)
+	policy, err := newToolPolicy(project, home, defaultTempRoots(), n.AllowRules, append(denyRules, pluginRules...))
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}

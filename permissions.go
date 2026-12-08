@@ -51,6 +51,7 @@ var builtinDenyTokens = []string{
 	"Edit(/katabira.yaml)",
 	"Edit(/nodes/**)",
 	"Edit(/.mcp.json)",
+	"Edit(/katabira.lock)",
 	"Read(/profiles.yml)",
 	"Edit(/profiles.yml)",
 	"Read(/profiles.yaml)",
@@ -314,11 +315,13 @@ func (p *pathPattern) resolvedPrefix() *pathPattern {
 	return &pathPattern{raw: p.raw, base: baseAbsolute, segments: append(segs, p.segments[n:]...)}
 }
 
-// runArtifactsDenyRule returns a Read deny rule, which also denies Edit, for
-// every file under dir, the directory that holds all runs of the project.
-// The built-in Read(/.katabira/**) rule covers it only when it is the default
-// directory inside the project.
-func runArtifactsDenyRule(dir string) (permissionRule, error) {
+// directoryDenyRule returns a deny rule of tool for every file under dir, by
+// its absolute path. A Read rule also denies Edit. katabira uses it for the
+// directory that holds all runs of the project, which the built-in
+// Read(/.katabira/**) rule covers only when it is the default directory, and
+// for plugin directories, so that Skill nodes cannot replace an executable
+// that katabira starts.
+func directoryDenyRule(tool, dir string) (permissionRule, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return permissionRule{}, err
@@ -330,7 +333,7 @@ func runArtifactsDenyRule(dir string) (permissionRule, error) {
 		}
 	}
 	pattern := "/" + filepath.ToSlash(abs) + "/**"
-	return permissionRule{Tool: "Read", Pattern: pattern, path: &pathPattern{raw: pattern, base: baseAbsolute, segments: append(segments, "**")}}, nil
+	return permissionRule{Tool: tool, Pattern: pattern, path: &pathPattern{raw: pattern, base: baseAbsolute, segments: append(segments, "**")}}, nil
 }
 
 var globEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`)

@@ -127,15 +127,7 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 	if err != nil {
 		return nil, err
 	}
-	configPath, err := resolveYAMLPath(project, "katabira")
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := parseProjectConfig(data)
+	cfg, err := loadProjectConfig(project)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +150,12 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 	}
 	seen := map[string]bool{}
 	var endpoints []preparedEndpoint
+	prepared := false
+	defer func() {
+		if !prepared {
+			(&preparedServer{endpoints: endpoints}).close()
+		}
+	}()
 	for _, ep := range cfg.Endpoints {
 		if ep.Path == "" || !strings.HasPrefix(ep.Path, "/") || strings.ContainsAny(ep.Path, "?#") {
 			return nil, fmt.Errorf("invalid endpoint path %q", ep.Path)
@@ -190,10 +188,11 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 				return nil, fmt.Errorf("endpoint %s input: %w", ep.Path, err)
 			}
 		}
-		plan, err := prepareProject(ctx, project, profilesPath, profileName, ep.Tag, "startup")
+		plan, err := prepareProject(ctx, project, profilesPath, profileName, ep.Tag, "startup", true)
 		if err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
+		endpoints = append(endpoints, preparedEndpoint{plan: plan})
 		if err := validateExecutableRefs(plan); err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
@@ -203,9 +202,17 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 		if err := validateEndpointInvocationAndResponse(ep, plan); err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
-		endpoints = append(endpoints, preparedEndpoint{config: ep, plan: plan, inputSchema: schema, authenticator: authenticator})
+		endpoints[len(endpoints)-1] = preparedEndpoint{config: ep, plan: plan, inputSchema: schema, authenticator: authenticator}
 	}
+	prepared = true
 	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns, readTimeout: readTimeout}, nil
+}
+
+// close stops the plugins started for every endpoint.
+func (s *preparedServer) close() {
+	for _, ep := range s.endpoints {
+		ep.plan.profile.closeProviders()
+	}
 }
 
 func validateExecutableRefs(plan *preparedProject) error {
@@ -354,6 +361,7 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 	if err != nil {
 		return err
 	}
+	defer server.close()
 	var extension *lambroutines.Extension
 	if lambroutines.OnLambdaRuntime() {
 		extension, err = lambroutines.Start(lambroutines.WithContext(ctx))
