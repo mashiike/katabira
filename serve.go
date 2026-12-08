@@ -3,11 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -25,12 +25,27 @@ import (
 )
 
 type endpointConfig struct {
-	Path    string         `yaml:"path"`
-	Methods []string       `yaml:"methods"`
-	Tag     string         `yaml:"tag"`
-	Input   *[]outputField `yaml:"input"`
-	Auth    yaml.Node      `yaml:"auth"`
+	Path       string                  `yaml:"path"`
+	Methods    []string                `yaml:"methods"`
+	Tag        string                  `yaml:"tag"`
+	Input      *[]outputField          `yaml:"input"`
+	Auth       yaml.Node               `yaml:"auth"`
+	Invocation string                  `yaml:"invocation"`
+	Response   *endpointResponseConfig `yaml:"response"`
 }
+
+// endpointResponseConfig is an endpoint's response setting: a body template
+// rendered for each request and its content type, both required. An endpoint
+// without one answers with an empty body.
+type endpointResponseConfig struct {
+	ContentType string `yaml:"content-type"`
+	Body        string `yaml:"body"`
+}
+
+const (
+	invocationSync  = "sync"
+	invocationAsync = "async"
+)
 
 // defaultMaxConcurrentRuns is how many webhook runs serve executes at once when
 // katabira.yml does not set serve.max-concurrent-runs. The limit is per serve
@@ -99,13 +114,12 @@ func writeFinalRunStatus(runDir, id, status, tag string, runErr error) {
 }
 
 // recordRunPanic turns a panic in a webhook run into a failed run: it logs the
-// stack, marks run.json failed, and returns the error for the run. Without it
-// the panic would end the whole serve process and every other run.
-func recordRunPanic(runDir, id, tag string, recovered any) error {
+// stack and marks run.json failed. Without it the panic would end the whole
+// serve process and every other run.
+func recordRunPanic(runDir, id, tag string, recovered any) {
 	err := fmt.Errorf("run panicked: %v", recovered)
 	slog.Error("webhook run panicked", "run_id", id, "error", err, "stack", string(debug.Stack()))
 	writeFinalRunStatus(runDir, id, "failed", tag, err)
-	return err
 }
 
 func prepareServer(ctx context.Context, project, profilesPath, profileName string) (*preparedServer, error) {
@@ -183,6 +197,12 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 		if err := validateExecutableRefs(plan); err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
+		if ep.Invocation == "" {
+			ep.Invocation = invocationAsync
+		}
+		if err := validateEndpointInvocationAndResponse(ep, plan); err != nil {
+			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
+		}
 		endpoints = append(endpoints, preparedEndpoint{config: ep, plan: plan, inputSchema: schema, authenticator: authenticator})
 	}
 	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns, readTimeout: readTimeout}, nil
@@ -207,12 +227,126 @@ func validateExecutableRefs(plan *preparedProject) error {
 				}
 				return refValue(runDir, n, dep), nil
 			},
+			Output: func(dep string) (any, error) {
+				if !slices.Contains(n.Deps, dep) {
+					return nil, fmt.Errorf("output %q was not declared during preparation", dep)
+				}
+				return outputPlaceholder(plan.nodes[dep].Schema)
+			},
 		})
 		if err != nil {
 			return fmt.Errorf("node %s execute template: %w", id, err)
 		}
 	}
 	return nil
+}
+
+// validateEndpointInvocationAndResponse checks an endpoint's invocation and
+// response settings at startup, rendering a non-empty response.body once with
+// placeholder values so that unknown nodes and fields fail before serving.
+func validateEndpointInvocationAndResponse(ep endpointConfig, plan *preparedProject) error {
+	if ep.Invocation != invocationSync && ep.Invocation != invocationAsync {
+		return fmt.Errorf("invocation must be %s or %s, got %q", invocationSync, invocationAsync, ep.Invocation)
+	}
+	if ep.Response == nil {
+		return nil
+	}
+	if ep.Response.Body == "" {
+		return fmt.Errorf("response.body is required when response is set; omit response for an empty body")
+	}
+	if ep.Response.ContentType == "" {
+		return fmt.Errorf("response.content-type is required when response is set")
+	}
+	mediaType, _, err := mime.ParseMediaType(ep.Response.ContentType)
+	if err != nil {
+		return fmt.Errorf("response.content-type: %w", err)
+	}
+	if !strings.Contains(mediaType, "/") {
+		return fmt.Errorf("response.content-type: %q is not a type/subtype media type", ep.Response.ContentType)
+	}
+	requireSelectedNode := func(function, id string) error {
+		if ep.Invocation == invocationAsync {
+			return fmt.Errorf("%s(%q) is not available in an async response: the run has not finished when it is sent", function, id)
+		}
+		if plan.known[id] == nil {
+			return fmt.Errorf("unknown %s %q", function, id)
+		}
+		if plan.nodes[id] == nil {
+			return fmt.Errorf("%s %q is not selected by this endpoint", function, id)
+		}
+		return nil
+	}
+	_, err = renderEndpointResponseTemplate(ep.Response.Body, endpointResponseTemplateVars{
+		RunID: "startup",
+		Output: func(id string) (any, error) {
+			if err := requireSelectedNode("output", id); err != nil {
+				return nil, err
+			}
+			return outputPlaceholder(plan.nodes[id].Schema)
+		},
+		Status: func(id string) (string, error) {
+			if err := requireSelectedNode("status", id); err != nil {
+				return "", err
+			}
+			return "success", nil
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("response.body: %w", err)
+	}
+	return nil
+}
+
+// endpointResponse renders what an endpoint answers for an accepted async run
+// or a successful sync run: an empty body without a response setting,
+// otherwise the endpoint's response.body and content-type. results holds the
+// run's node results and is nil for an async endpoint, whose body cannot use
+// output or status.
+func endpointResponse(ep preparedEndpoint, id string, results map[string]nodeResult) (string, []byte, error) {
+	if ep.config.Response == nil {
+		return "", nil, nil
+	}
+	resultOf := func(function, node string) (nodeResult, error) {
+		result, ok := results[node]
+		if !ok {
+			return nodeResult{}, fmt.Errorf("%s %q has no result in this run", function, node)
+		}
+		return result, nil
+	}
+	body, err := renderEndpointResponseTemplate(ep.config.Response.Body, endpointResponseTemplateVars{
+		RunID: id,
+		Output: func(node string) (any, error) {
+			result, err := resultOf("output", node)
+			if err != nil {
+				return nil, err
+			}
+			if result.Status != "success" {
+				return nil, fmt.Errorf("output %q has no successful result in this run (status %s)", node, result.Status)
+			}
+			return decodeOutputValue(ep.plan.nodes[node].Schema, result.Output)
+		},
+		Status: func(node string) (string, error) {
+			result, err := resultOf("status", node)
+			if err != nil {
+				return "", err
+			}
+			return result.Status, nil
+		},
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return ep.config.Response.ContentType, []byte(body), nil
+}
+
+func writeEndpointResponse(w http.ResponseWriter, code int, contentType string, body []byte) {
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	w.WriteHeader(code)
+	if _, err := w.Write(body); err != nil {
+		slog.Warn("cannot write webhook response", "error", err)
+	}
 }
 
 func serveProject(ctx context.Context, project, profilesPath, profileName, address string) error {
@@ -353,6 +487,16 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "cannot create run", http.StatusInternalServerError)
 			return
 		}
+		var acceptedType string
+		var acceptedBody []byte
+		if ep.config.Invocation == invocationAsync {
+			acceptedType, acceptedBody, err = endpointResponse(ep, id, nil)
+			if err != nil {
+				slog.Error("cannot render webhook response", "path", ep.config.Path, "error", err)
+				http.Error(w, "cannot render response", http.StatusInternalServerError)
+				return
+			}
+		}
 		runDir := runDirectory(ep.plan.project, id)
 		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
 			http.Error(w, "cannot create run", http.StatusInternalServerError)
@@ -366,16 +510,17 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "cannot save run", http.StatusInternalServerError)
 			return
 		}
-		run := func(runCtx context.Context) (err error) {
+		run := func(runCtx context.Context) (status string, results map[string]nodeResult) {
 			defer func() { <-slots }()
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					err = recordRunPanic(runDir, id, ep.config.Tag, recovered)
+					recordRunPanic(runDir, id, ep.config.Tag, recovered)
+					status, results = "failed", nil
 				}
 			}()
 			var output bytes.Buffer
-			err = executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), &output, "", id, true)
-			status := "success"
+			results, err := executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), &output, "", id, true)
+			status = "success"
 			switch {
 			case errors.Is(err, errRunCanceled):
 				status = "canceled"
@@ -385,17 +530,59 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 				slog.Error("webhook run failed", "run_id", id, "error", err)
 			}
 			writeFinalRunStatus(runDir, id, status, ep.config.Tag, err)
-			return err
+			return status, results
 		}
 		slotHandedToRun = true
+		if ep.config.Invocation == invocationSync {
+			status, results := func() (string, map[string]nodeResult) {
+				work.Add(1)
+				defer work.Done()
+				return run(serverCtx)
+			}()
+			writeSyncRunResponse(w, ep, id, status, results)
+			return
+		}
+		backgroundRun := func(runCtx context.Context) error {
+			if status, _ := run(runCtx); status != "success" {
+				return fmt.Errorf("webhook run %s %s", id, status)
+			}
+			return nil
+		}
 		if scope != nil {
-			scope.Go(run)
+			scope.Go(backgroundRun)
 		} else {
 			work.Add(1)
-			go func() { defer work.Done(); _ = run(serverCtx) }()
+			go func() { defer work.Done(); _ = backgroundRun(serverCtx) }()
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]string{"run_id": id, "status": "accepted"})
+		writeEndpointResponse(w, http.StatusAccepted, acceptedType, acceptedBody)
 	})
+}
+
+// syncRunStatusCode maps the final status of a sync run to its HTTP status.
+func syncRunStatusCode(status string) int {
+	switch status {
+	case "success":
+		return http.StatusOK
+	case "canceled":
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// writeSyncRunResponse answers a sync request once its run has finished. Only
+// a successful run gets the endpoint's response.body; a failed or canceled run
+// gets an empty body, because the nodes the body reads may have no result.
+func writeSyncRunResponse(w http.ResponseWriter, ep preparedEndpoint, id, status string, results map[string]nodeResult) {
+	if status != "success" {
+		writeEndpointResponse(w, syncRunStatusCode(status), "", nil)
+		return
+	}
+	contentType, body, err := endpointResponse(ep, id, results)
+	if err != nil {
+		slog.Error("cannot render webhook response", "run_id", id, "path", ep.config.Path, "error", err)
+		http.Error(w, "cannot render response", http.StatusInternalServerError)
+		return
+	}
+	writeEndpointResponse(w, syncRunStatusCode(status), contentType, body)
 }

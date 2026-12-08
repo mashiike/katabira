@@ -21,21 +21,27 @@ var templateGlobalFunctions = []string{"range", "dict", "namespace", "cycler", "
 
 // nodeTemplateVars are the values a SKILL.md or .sh node template sees.
 // Execute is false while dependencies are collected and true when the node runs.
+// Ref returns where an upstream result is stored; Output returns its output value.
 type nodeTemplateVars struct {
 	Execute  bool
 	RunID    string
 	Ref      func(id string) (string, error)
+	Output   func(id string) (any, error)
 	Selected func(id string) (bool, error)
 }
 
-// renderNodeTemplate renders a node body with env, ref, execute, and run_id.
-// A failed env or ref call fails the render even when the template swallowed
-// the error, as default and list literals do.
+// renderNodeTemplate renders a node body with env, ref, output, selected,
+// execute, and run_id. A failed env, ref, or output call fails the render even
+// when the template swallowed the error, as default and list literals do.
 func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 	var calls callErrors
 	ref := vars.Ref
 	if ref == nil {
 		ref = func(string) (string, error) { return "", fmt.Errorf("ref is not available") }
+	}
+	output := vars.Output
+	if output == nil {
+		output = func(string) (any, error) { return nil, fmt.Errorf("output is not available") }
 	}
 	selected := vars.Selected
 	if selected == nil {
@@ -44,9 +50,30 @@ func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 	return calls.check(renderTemplate(source, map[string]any{
 		"env":      calls.recordEnv(),
 		"ref":      calls.record(ref),
+		"output":   calls.recordOutput(output),
 		"selected": calls.recordSelected(selected),
 		"execute":  vars.Execute,
 		"run_id":   vars.RunID,
+	}))
+}
+
+// endpointResponseTemplateVars are the values an endpoint's response.body
+// sees. env and ref are left out so that a response cannot expose secrets or
+// where a run is stored.
+type endpointResponseTemplateVars struct {
+	RunID  string
+	Output func(id string) (any, error)
+	Status func(id string) (string, error)
+}
+
+// renderEndpointResponseTemplate renders an endpoint's response.body with
+// output, status, and run_id.
+func renderEndpointResponseTemplate(source string, vars endpointResponseTemplateVars) (string, error) {
+	var calls callErrors
+	return calls.check(renderTemplate(source, map[string]any{
+		"output": calls.recordOutput(vars.Output),
+		"status": calls.record(vars.Status),
+		"run_id": vars.RunID,
 	}))
 }
 
@@ -61,6 +88,16 @@ type callErrors []error
 func (c *callErrors) record(fn func(string) (string, error)) func(string) (string, error) {
 	return func(arg string) (string, error) {
 		value, err := fn(arg)
+		if err != nil {
+			*c = append(*c, err)
+		}
+		return value, err
+	}
+}
+
+func (c *callErrors) recordOutput(fn func(string) (any, error)) func(string) (any, error) {
+	return func(id string) (any, error) {
+		value, err := fn(id)
 		if err != nil {
 			*c = append(*c, err)
 		}
@@ -113,13 +150,23 @@ func templateEnv(name string, fallback ...string) (string, error) {
 }
 
 func shellQuoteFilter(_ *exec.Evaluator, in *exec.Value, params *exec.VarArgs) *exec.Value {
+	if in.IsError() {
+		return in
+	}
 	if len(params.Args) > 0 || len(params.KwArgs) > 0 {
 		return exec.AsValue(fmt.Errorf("shell_quote takes no arguments"))
 	}
 	return exec.AsValue("'" + strings.ReplaceAll(in.String(), "'", `'\''`) + "'")
 }
 
-func renderTemplate(source string, data map[string]any) (string, error) {
+// renderTemplate renders source with data. A panic inside Gonja, such as an
+// integer modulo by zero, is returned as an error instead of ending the process.
+func renderTemplate(source string, data map[string]any) (rendered string, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			rendered, err = "", fmt.Errorf("template panicked: %v", recovered)
+		}
+	}()
 	cfg := config.New()
 	cfg.StrictUndefined = true
 	cfg.KeepTrailingNewline = true

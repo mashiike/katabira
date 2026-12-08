@@ -175,13 +175,16 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 | Name | Meaning |
 |---|---|
 | `ref('id')` | Depend on node `id`. In a shell node it renders the path of the upstream `result.json`; in a Skill node it renders an ID that the `ReadNodeResult` tool accepts. |
-| `selected('id')` | Whether `id` is selected in this run, so a shared node can `ref()` only the selected branches. |
+| `output('id')` | Depend on node `id` and use its `output` value: an object with every schema field when `id` has an output schema (integer fields are integers; optional fields that are missing are `none`), otherwise the output text. |
+| `selected('id')` | Whether `id` is selected in this run, so a shared node can `ref()` or `output()` only the selected branches. |
 | `env('NAME', 'default')` | An environment variable. |
 | `execute` | `false` while dependencies are collected, `true` when the node runs. |
 | `run_id` | The run ID. |
 | `shell_quote` | A filter that quotes a value for `/bin/sh`. |
 
 Undefined variables are errors. `if`, `for`, `set`, and `raw` are available; `include`, `extends`, `import`, and `macro` are disabled. Wrap literal `{{ }}` in `{% raw %}`.
+
+While dependencies are collected, `output('id')` returns zero values: `""`, `0`, `false`, and one-item arrays. A misspelled field therefore fails before any node runs, and so does any index into a string or an index other than `[0]` into an array, such as `tags[1]` or `tags[-1]`; check the length first (`{% if output('a').tags | length > 1 %}`). It also means that a `ref()` or `output()` call reached only through a branch on an output value, such as `{% if output('a').flag %}{{ output('b') }}{% endif %}`, is not collected as a dependency. With `--tag` and under `serve` such a call fails as undeclared; without a tag it fails unless the node already ran. Call every `ref()` and `output()` outside value branches.
 
 ### Shell nodes
 
@@ -196,11 +199,13 @@ mkdir -p -- "$report_dir"
 jq -n --arg dir "$report_dir" '{status:"success", output:{report_dir:$dir}}' > "$KATABIRA_RESULT_FILE"
 ```
 
-Quote every `ref()` and `env()` value with `shell_quote`; upstream output may come from an LLM that read untrusted input.
+Quote every `ref()`, `output()`, and `env()` value with `shell_quote`; upstream output may come from an LLM that read untrusted input. `output()` puts the value itself into the script, so a missing quote lets that output run as commands. Pass an object through `tojson` first: `{{ output('criteria') | tojson | shell_quote }}`.
 
 ### Skill nodes
 
 A Skill node runs an LLM agent with the rendered `SKILL.md` body as its instruction. The agent ends with a JSON object `{"status": ..., "output": ..., "remarks": ...}`, where `status` is `success`, `failed`, or `skip_downstream`.
+
+`output('id')` writes the upstream value into the instruction itself, where instructions hidden in it are most likely to be followed. Use it for short values you trust; for upstream output that came from untrusted input, use `ref('id')` and let the agent read it with `ReadNodeResult`.
 
 ### Resuming
 
@@ -228,7 +233,7 @@ allowed-tools: Read Grep Edit(reports/**) Bash(git status) Bash(jq:*) WebSearch
 
 ## Webhooks
 
-`katabira serve` serves the endpoints in `katabira.yml`. A valid request receives `202 Accepted` with a `run_id`, and the run continues in the background. Its status (`accepted`, then `success`, `failed`, or `canceled`) is saved in `.katabira/runs/<run-id>/run.json`.
+`katabira serve` serves the endpoints in `katabira.yml`. By default (`invocation: async`), a valid request receives `202 Accepted` and the run continues in the background. With `invocation: sync`, the request waits for the run. Either way the body is empty unless the endpoint sets `response`; the run ID is in the server log. Either way, the run's status (`accepted`, then `success`, `failed`, or `canceled`) is saved in `.katabira/runs/<run-id>/run.json`.
 
 ```yaml
 endpoints:
@@ -252,6 +257,57 @@ serve:
 - Headers must arrive within 10 seconds and the whole request within `read-timeout`. Bodies over 10 MiB get `413`.
 - Requests beyond `max-concurrent-runs` get `429` and create no run. Runs are not queued.
 - On SIGINT or SIGTERM the server answers `503`, cancels running runs, and records them as `canceled`. A panic inside a run is recorded as `failed` and does not stop the server.
+
+### Sync endpoints and responses
+
+```yaml
+endpoints:
+  - path: /summarize
+    tag: summarize
+    auth: {type: none}
+    invocation: sync            # default async
+    response:
+      content-type: application/json
+      body: '{{ output("summarize") | tojson }}'
+  - path: /kick
+    auth: {type: none}
+    response:
+      content-type: application/json
+      body: '{"run_id": {{ run_id | tojson }}}'
+```
+
+A sync request is answered when its run ends:
+
+| Run status | HTTP status | Body |
+|---|---|---|
+| `success` | `200` | `response.body`, or empty without `response` |
+| `failed` | `500` | empty |
+| `canceled` | `503` | empty |
+
+A run whose nodes were `skipped` after a `skip_downstream` still succeeds.
+
+`response` sets the body for each request:
+
+- Without `response`, an endpoint answers with an empty body.
+- With `response`, both `body` and `content-type` are required. `body` is a template; `content-type` must be a `type/subtype` media type.
+
+The template sees only the following; `env()` and `ref()` are not available, so a response cannot reveal secrets or where runs are stored:
+
+| Name | Meaning |
+|---|---|
+| `output('id')` | Node `id`'s output, as in node templates. Fails if `id` did not succeed. |
+| `status('id')` | Node `id`'s result status. Use it to guard nodes that may be skipped, as in `{% if status('a') == 'success' %}`. |
+| `run_id` | The run ID. |
+
+Rendering rules:
+
+- Templates are not escaped. Write JSON with `tojson` rather than by hand: a value placed between quotes without it can break the JSON or add fields of an LLM's choosing.
+- Be careful with `text/html` bodies that contain LLM output.
+- An async body is rendered before the run starts, so it cannot use `output()` or `status()`.
+- A body that refers to a node outside the endpoint's `tag`, or to a field missing from the node's schema, fails at startup.
+- If a successful run's body fails to render, the request gets `500` and the run stays `success`.
+
+A sync run keeps going when the client disconnects, and holds its slot of `max-concurrent-runs` until it ends. A client that retries after a timeout can start the same work twice. The platform in front of katabira may also limit how long a request can wait, such as Cloud Run's request timeout or a Lambda function's timeout.
 
 ### Authentication
 
@@ -280,7 +336,7 @@ The issuer is discovered on the first request. Until discovery succeeds the endp
 
 ### AWS Lambda
 
-On Lambda, `serve` accepts HTTP events through [Ridge](https://github.com/fujiwara/ridge) and keeps runs going after the 202 response with [lambroutines](https://github.com/mashiike/lambroutines). Each execution environment takes the next request only after its runs finish, so limit total concurrency with the function's reserved concurrency rather than `max-concurrent-runs`.
+On Lambda, `serve` accepts HTTP events through [Ridge](https://github.com/fujiwara/ridge) and keeps async runs going after the 202 response with [lambroutines](https://github.com/mashiike/lambroutines). A sync run executes inside the invocation, so a run longer than the function timeout ends without a response. Each execution environment takes the next request only after its runs finish, so limit total concurrency with the function's reserved concurrency rather than `max-concurrent-runs`.
 
 Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the execution environment. Set `KATABIRA_RUNS_DIR` to another writable directory if they must last; it must not contain the project.
 

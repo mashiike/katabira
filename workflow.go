@@ -241,6 +241,18 @@ func prepareNodes(nodes map[string]*node, runDir string) error {
 func prepareNodesForSelection(nodes, known map[string]*node, runDir string) error {
 	for _, n := range nodes {
 		n.Deps = nil
+		declare := func(function, id string) error {
+			if nodes[id] == nil {
+				return fmt.Errorf("unknown %s %q", function, id)
+			}
+			if id == n.ID {
+				return fmt.Errorf("node %s references itself", id)
+			}
+			if !slices.Contains(n.Deps, id) {
+				n.Deps = append(n.Deps, id)
+			}
+			return nil
+		}
 		_, err := renderNodeTemplate(n.Source, nodeTemplateVars{
 			RunID: runIDFromDir(runDir),
 			Selected: func(id string) (bool, error) {
@@ -250,16 +262,16 @@ func prepareNodesForSelection(nodes, known map[string]*node, runDir string) erro
 				return nodes[id] != nil, nil
 			},
 			Ref: func(id string) (string, error) {
-				if nodes[id] == nil {
-					return "", fmt.Errorf("unknown ref %q", id)
-				}
-				if id == n.ID {
-					return "", fmt.Errorf("node %s references itself", id)
-				}
-				if !slices.Contains(n.Deps, id) {
-					n.Deps = append(n.Deps, id)
+				if err := declare("ref", id); err != nil {
+					return "", err
 				}
 				return refValue(runDir, n, id), nil
+			},
+			Output: func(id string) (any, error) {
+				if err := declare("output", id); err != nil {
+					return nil, err
+				}
+				return outputPlaceholder(nodes[id].Schema)
 			},
 		})
 		if err != nil {
@@ -470,10 +482,11 @@ func prepareProject(ctx context.Context, project, profilesPath, profileName, tag
 }
 
 func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string) error {
-	return executePreparedProject(ctx, plan, input, stdout, resumeID, runID, false)
+	_, err := executePreparedProject(ctx, plan, input, stdout, resumeID, runID, false)
+	return err
 }
 
-func executePreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string, allowEmpty bool) error {
+func executePreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string, allowEmpty bool) (map[string]nodeResult, error) {
 	project, cfg, profile, nodes, order := plan.project, plan.cfg, plan.profile, plan.nodes, plan.order
 	ctx = withSelectedProfile(ctx, profile)
 	selectedProfilePath := profile.Path
@@ -483,41 +496,41 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 	if resumeID == "" {
 		request, err = io.ReadAll(input)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !allowEmpty && len(bytes.TrimSpace(request)) == 0 {
-			return fmt.Errorf("stdin is empty")
+			return nil, fmt.Errorf("stdin is empty")
 		}
 		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
-			return err
+			return nil, err
 		}
 		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), request, 0600); err != nil {
-			return err
+			return nil, err
 		}
 		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order}); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		var selection runSelection
 		data, err := os.ReadFile(filepath.Join(runDir, "selection.json"))
 		if os.IsNotExist(err) {
-			return fmt.Errorf("resume selection is missing")
+			return nil, fmt.Errorf("resume selection is missing")
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := json.Unmarshal(data, &selection); err != nil {
-			return fmt.Errorf("saved selection: %w", err)
+			return nil, fmt.Errorf("saved selection: %w", err)
 		}
 		if err := checkRunFormatVersion("selection.json", selection.RunFormatVersion); err != nil {
-			return err
+			return nil, err
 		}
 		if selection.Tag != plan.tag || !slices.Equal(selection.Nodes, order) {
-			return fmt.Errorf("resume selection differs from saved run")
+			return nil, fmt.Errorf("resume selection differs from saved run")
 		}
 		request, err = os.ReadFile(filepath.Join(runDir, "input.txt"))
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	results := map[string]nodeResult{}
@@ -530,18 +543,18 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 				continue
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 			var old nodeResult
 			if err := json.Unmarshal(data, &old); err != nil {
-				return fmt.Errorf("saved result for %s: %w", id, err)
+				return nil, fmt.Errorf("saved result for %s: %w", id, err)
 			}
 			if err := checkRunFormatVersion(filepath.Join("nodes", id, "result.json"), old.RunFormatVersion); err != nil {
-				return err
+				return nil, err
 			}
 			if old.Status == "success" {
 				if err := validateNodeResult(old, enforcedSchema(nodes[id])); err != nil {
-					return fmt.Errorf("saved result for %s: %w", id, err)
+					return nil, fmt.Errorf("saved result for %s: %w", id, err)
 				}
 				results[id] = old
 				state.NodeStatus[id] = "success"
@@ -553,7 +566,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		if err := ctx.Err(); err != nil {
 			fmt.Fprintf(stdout, "run: %s\n", runDir)
 			slog.Warn("run canceled", "run_id", runID, "error", err)
-			return fmt.Errorf("%w: %w", errRunCanceled, err)
+			return nil, fmt.Errorf("%w: %w", errRunCanceled, err)
 		}
 		if state.NodeStatus[id] == "success" {
 			slog.Info("node reused", "run_id", runID, "node", id)
@@ -563,11 +576,11 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		n := nodes[id]
 		nodeDir := filepath.Join(runDir, "nodes", id)
 		if err := os.MkdirAll(nodeDir, 0700); err != nil {
-			return err
+			return nil, err
 		}
 		state.NodeStatus[id] = "running"
 		if err := writeJSON(filepath.Join(runDir, "state.json"), state); err != nil {
-			return err
+			return nil, err
 		}
 		result := nodeResult{}
 		blocked := false
@@ -587,12 +600,12 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			written := slices.Sorted(maps.Keys(results))
 			before, err := protectedDigest(project, runDir, written, selectedProfilePath)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, string(request), plan.tag != "" || allowEmpty)
 			after, err := protectedDigest(project, runDir, written, selectedProfilePath)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if changedProtected = diffDigest(before, after); len(changedProtected) > 0 {
 				result = nodeResult{Status: "failed", Remarks: "node changed protected files: " + strings.Join(changedProtected, ", ")}
@@ -611,23 +624,23 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		results[id] = result
 		state.NodeStatus[id] = result.Status
 		if err := writeJSON(filepath.Join(nodeDir, "result.json"), result); err != nil {
-			return err
+			return nil, err
 		}
 		if err := writeJSON(filepath.Join(runDir, "state.json"), state); err != nil {
-			return err
+			return nil, err
 		}
 		logNodeResult(runID, id, n.Kind, result, time.Since(started), blocked)
 		fmt.Fprintf(stdout, "%s: %s\n", id, result.Status)
 		if len(changedProtected) > 0 {
 			fmt.Fprintf(stdout, "run: %s\n", runDir)
-			return fmt.Errorf("node %s changed protected files (%s); workflow stopped", id, strings.Join(changedProtected, ", "))
+			return nil, fmt.Errorf("node %s changed protected files (%s); workflow stopped", id, strings.Join(changedProtected, ", "))
 		}
 	}
 	fmt.Fprintf(stdout, "run: %s\n", runDir)
 	for _, id := range order {
 		if results[id].Status == "canceled" {
 			slog.Warn("run canceled", "run_id", runID, "node", id)
-			return fmt.Errorf("%w: node %s was canceled", errRunCanceled, id)
+			return nil, fmt.Errorf("%w: node %s was canceled", errRunCanceled, id)
 		}
 	}
 	var failed []string
@@ -638,10 +651,10 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 	}
 	if len(failed) > 0 {
 		slog.Error("run finished", "run_id", runID, "status", "failed", "failed_nodes", failed)
-		return errors.New("workflow failed; see run artifacts")
+		return nil, errors.New("workflow failed; see run artifacts")
 	}
 	slog.Info("run finished", "run_id", runID, "status", "success")
-	return nil
+	return results, nil
 }
 
 // errRunCanceled marks a run that stopped because its context was canceled,
@@ -667,6 +680,15 @@ func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Durat
 }
 
 func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, nodes, known map[string]*node, results map[string]nodeResult, cfg projectConfig, input string, strictRefs bool) nodeResult {
+	checkUpstream := func(function, id string) error {
+		if strictRefs && !slices.Contains(n.Deps, id) {
+			return fmt.Errorf("%s %q was not declared during preparation", function, id)
+		}
+		if results[id].Status != "success" {
+			return fmt.Errorf("%s %q has no successful result in this run", function, id)
+		}
+		return nil
+	}
 	rendered, err := renderNodeTemplate(n.Source, nodeTemplateVars{
 		Execute: true,
 		RunID:   runIDFromDir(runDir),
@@ -677,13 +699,16 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 			return nodes[id] != nil, nil
 		},
 		Ref: func(id string) (string, error) {
-			if strictRefs && !slices.Contains(n.Deps, id) {
-				return "", fmt.Errorf("ref %q was not declared during preparation", id)
-			}
-			if results[id].Status != "success" {
-				return "", fmt.Errorf("ref %q has no successful result in this run", id)
+			if err := checkUpstream("ref", id); err != nil {
+				return "", err
 			}
 			return refValue(runDir, n, id), nil
+		},
+		Output: func(id string) (any, error) {
+			if err := checkUpstream("output", id); err != nil {
+				return nil, err
+			}
+			return decodeOutputValue(nodes[id].Schema, results[id].Output)
 		},
 	})
 	if err != nil {

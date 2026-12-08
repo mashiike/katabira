@@ -94,12 +94,21 @@ func TestNodeTemplateRejects(t *testing.T) {
 		{"default で隠れた ref のエラー", "{{ ref('broken') | default('x') }}"},
 		{"リストの中の ref のエラー", "{{ [ref('broken')] | join(',') }}"},
 		{"リストの中の env のエラー", "{{ [env('MISSING_KATABIRA_TEST_KEY')] | join(',') }}"},
+		{"shell_quote を通した未定義の名前", "{{ foo | shell_quote }}"},
+		{"output のエラーを伝える", "{{ output('broken') }}"},
+		{"default で隠れた output のエラー", "{{ output('broken') | default('x') }}"},
+		{"リストの中の output のエラー", "{{ [output('broken')] | join(',') }}"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := renderNodeTemplate(tt.source, nodeTemplateVars{RunID: "r-1", Ref: func(id string) (string, error) {
 				if id == "broken" {
 					return "", fmt.Errorf("no result")
+				}
+				return id, nil
+			}, Output: func(id string) (any, error) {
+				if id == "broken" {
+					return nil, fmt.Errorf("no result")
 				}
 				return id, nil
 			}})
@@ -139,5 +148,28 @@ func TestNodeTemplateCommentSwallowsTextUntilClose(t *testing.T) {
 	}
 	if strings.Contains(got, "ARR") || !strings.Contains(got, "echo after") {
 		t.Fatalf("render = %q; Jinja comment behavior changed", got)
+	}
+}
+
+func TestEndpointResponseTemplateHidesEnvAndRef(t *testing.T) {
+	t.Parallel()
+	vars := endpointResponseTemplateVars{
+		RunID: "run",
+		Output: func(id string) (any, error) {
+			if id == "broken" {
+				return nil, fmt.Errorf("no result")
+			}
+			return "", nil
+		},
+		Status: func(string) (string, error) { return "success", nil },
+	}
+	for _, source := range []string{"{{ env('HOME') }}", "{{ ref('a') }}", "{{ selected('a') }}", "{{ output('broken') | default('x') }}"} {
+		if got, err := renderEndpointResponseTemplate(source, vars); err == nil {
+			t.Errorf("%s rendered %q; want an error", source, got)
+		}
+	}
+	got, err := renderEndpointResponseTemplate("{{ run_id }} {{ status('a') }}", vars)
+	if err != nil || got != "run success" {
+		t.Fatalf("render = %q, %v", got, err)
 	}
 }

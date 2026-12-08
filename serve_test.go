@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -67,7 +68,7 @@ func TestServeStartupFailsWithoutProviderCredentials(t *testing.T) {
 
 func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /one\n    auth: {type: none}\n    methods: [POST, PATCH]\n    tag: one\n    input:\n      - {name: request, type: string}\n  - path: /all\n    auth: {type: none}\n",
+		"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /one\n    auth: {type: none}\n    methods: [POST, PATCH]\n    tag: one\n    input:\n      - {name: request, type: string}\n    response: {content-type: application/json, body: '{\"run_id\": {{ run_id | tojson }}}'}\n  - path: /all\n    auth: {type: none}\n    response: {content-type: application/json, body: '{\"run_id\": {{ run_id | tojson }}}'}\n",
 		"nodes/schema.yml": "nodes:\n  - name: a\n    config: {tags: [one]}\n  - name: b\n    config: {tags: [two]}\n",
 		"nodes/a.sh":       "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 		"nodes/b.sh":       "printf '{\"status\":\"success\",\"output\":\"b\"}' > \"$KATABIRA_RESULT_FILE\"\n",
@@ -434,7 +435,7 @@ func TestServeCancelsRunsOnShutdown(t *testing.T) {
 	started := filepath.Join(t.TempDir(), "started")
 	t.Setenv("KATABIRA_TEST_STARTED", started)
 	project := writeProject(t, map[string]string{
-		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n",
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n    response: {content-type: application/json, body: '{\"run_id\": {{ run_id | tojson }}}'}\n",
 		"nodes/a.sh":   "touch \"$KATABIRA_TEST_STARTED\"\nwhile true; do sleep 0.05; done\n",
 		"nodes/b.sh":   "printf '{\"status\":\"success\",\"output\":\"b\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 	})
@@ -506,7 +507,7 @@ func TestServeCancelsRunsOnShutdown(t *testing.T) {
 
 func TestServeRecordsPanickingRunAsFailed(t *testing.T) {
 	project := writeProject(t, map[string]string{
-		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n",
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n    response: {content-type: application/json, body: '{\"run_id\": {{ run_id | tojson }}}'}\n",
 		"nodes/a.sh":   "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 	})
 	server, err := prepareServer(t.Context(), project, "", "")
@@ -543,5 +544,172 @@ func TestServeRecordsPanickingRunAsFailed(t *testing.T) {
 	}
 	if record.Status != "failed" || !strings.Contains(record.Error, "panicked") {
 		t.Fatalf("run.json = %s", data)
+	}
+}
+
+func TestSyncEndpointResponds(t *testing.T) {
+	started := filepath.Join(t.TempDir(), "started")
+	t.Setenv("KATABIRA_TEST_STARTED", started)
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n" +
+			"  - path: /ok\n    auth: {type: none}\n    tag: ok\n    invocation: sync\n    response:\n      content-type: application/json\n      body: '{\"summary\": {{ output(\"z\").summary | tojson }}, \"count\": {{ output(\"z\").count }}, \"run\": {{ run_id | tojson }}}'\n" +
+			"  - path: /fail\n    auth: {type: none}\n    tag: fail\n    invocation: sync\n    response: {content-type: text/plain, body: never}\n" +
+			"  - path: /skip\n    auth: {type: none}\n    tag: skip\n    invocation: sync\n    response:\n      content-type: text/plain\n      body: \"{% if status('after') == 'success' %}{{ output('after') }}{% else %}{{ status('after') }}{% endif %}\"\n" +
+			"  - path: /empty\n    auth: {type: none}\n    tag: ok\n" +
+			"  - path: /unguarded\n    auth: {type: none}\n    tag: skip\n    invocation: sync\n    response: {content-type: text/plain, body: \"{{ output('after') }}\"}\n" +
+			"  - path: /default\n    auth: {type: none}\n    tag: ok\n    invocation: sync\n" +
+			"  - path: /kick\n    auth: {type: none}\n    tag: ok\n    response: {content-type: text/plain, body: 'started {{ run_id }}'}\n" +
+			"  - path: /slow\n    auth: {type: none}\n    tag: slow\n    invocation: sync\n",
+		"nodes/schema.yml": zOutputSchemaYAML + "    config: {tags: [ok]}\n  - name: broken\n    config: {tags: [fail]}\n  - name: gate\n    config: {tags: [skip]}\n  - name: after\n    config: {tags: [skip]}\n  - name: slow\n    config: {tags: [slow]}\n",
+		"nodes/z.sh":       zScriptWritingSummaryCountTags,
+		"nodes/broken.sh":  "exit 1\n",
+		"nodes/gate.sh":    `printf '{"status":"skip_downstream","output":"stop"}' > "$KATABIRA_RESULT_FILE"` + "\n",
+		"nodes/after.sh":   "# {{ ref('gate') }}\n" + `printf '{"status":"success","output":"after"}' > "$KATABIRA_RESULT_FILE"` + "\n",
+		"nodes/slow.sh":    "touch \"$KATABIRA_TEST_STARTED\"\nwhile true; do sleep 0.05; done\n",
+	})
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var work sync.WaitGroup
+	handler := newWebhookHandler(serverCtx, server, nil, &work)
+	request := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader("go")))
+		return w
+	}
+
+	ok := request("/ok")
+	if ok.Code != http.StatusOK || ok.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("/ok: %d %v %s", ok.Code, ok.Header(), ok.Body.String())
+	}
+	var body struct {
+		Summary string `json:"summary"`
+		Count   int    `json:"count"`
+		Run     string `json:"run"`
+	}
+	if err := json.Unmarshal(ok.Body.Bytes(), &body); err != nil {
+		t.Fatalf("/ok body %q: %v", ok.Body.String(), err)
+	}
+	if body.Summary != "say \"hi\"\nbye" || body.Count != 3 || body.Run == "" {
+		t.Fatalf("/ok body = %+v", body)
+	}
+
+	fail := request("/fail")
+	if fail.Code != http.StatusInternalServerError || fail.Body.Len() != 0 {
+		t.Fatalf("/fail: %d %q; want 500 with an empty body", fail.Code, fail.Body.String())
+	}
+
+	skip := request("/skip")
+	if skip.Code != http.StatusOK || skip.Body.String() != "skipped" {
+		t.Fatalf("/skip: %d %q", skip.Code, skip.Body.String())
+	}
+
+	empty := request("/empty")
+	work.Wait()
+	if empty.Code != http.StatusAccepted || empty.Body.Len() != 0 || empty.Header().Get("Content-Type") != "" {
+		t.Fatalf("/empty: %d %q", empty.Code, empty.Body.String())
+	}
+
+	unguarded := request("/unguarded")
+	if unguarded.Code != http.StatusInternalServerError || !strings.Contains(unguarded.Body.String(), "cannot render response") {
+		t.Fatalf("/unguarded: %d %q; want 500 when the body reads a skipped node", unguarded.Code, unguarded.Body.String())
+	}
+
+	if got := request("/default"); got.Code != http.StatusOK || got.Body.Len() != 0 || got.Header().Get("Content-Type") != "" {
+		t.Fatalf("/default: %d %v %q; want 200 with an empty body", got.Code, got.Header(), got.Body.String())
+	}
+
+	kick := request("/kick")
+	work.Wait()
+	if kick.Code != http.StatusAccepted || kick.Header().Get("Content-Type") != "text/plain" || !strings.HasPrefix(kick.Body.String(), "started 2") {
+		t.Fatalf("/kick: %d %v %q", kick.Code, kick.Header(), kick.Body.String())
+	}
+
+	slow := make(chan *httptest.ResponseRecorder, 1)
+	go func() { slow <- request("/slow") }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slow node did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if got := <-slow; got.Code != http.StatusServiceUnavailable || got.Body.Len() != 0 {
+		t.Fatalf("/slow after shutdown: %d %s", got.Code, got.Body.String())
+	}
+}
+
+func TestEndpointResponseSettingsAreCheckedAtStartup(t *testing.T) {
+	tests := []struct {
+		name     string
+		endpoint string
+		want     string
+	}{
+		{"async で output", "invocation: async\n    response: {content-type: text/plain, body: \"{{ output('z') }}\"}", "not available in an async response"},
+		{"選ばれていないノード", "tag: ok\n    invocation: sync\n    response: {content-type: text/plain, body: \"{{ output('other') }}\"}", `output "other" is not selected by this endpoint`},
+		{"知らないノード", "invocation: sync\n    response: {content-type: text/plain, body: \"{{ status('nope') }}\"}", `unknown status "nope"`},
+		{"項目名の誤り", "invocation: sync\n    response: {content-type: text/plain, body: \"{{ output('z').summry }}\"}", "summry"},
+		{"content-type がない", "invocation: sync\n    response: {body: x}", "response.content-type is required when response is set"},
+		{"content-type だけ", "response: {content-type: text/plain}", "response.body is required"},
+		{"不正な invocation", "invocation: later", "invocation must be sync or async"},
+		{"不正な content-type", "invocation: sync\n    response: {content-type: json, body: x}", "response.content-type"},
+		{"実行時だけ呼ぶ output", "invocation: sync", `output "z" was not declared during preparation`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			project := writeProject(t, map[string]string{
+				"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n    " + tt.endpoint + "\n",
+				"nodes/schema.yml": zOutputSchemaYAML + "    config: {tags: [ok]}\n",
+				"nodes/z.sh":       zScriptWritingSummaryCountTags,
+				"nodes/other.sh":   "echo other\n",
+				"nodes/late.sh":    "{% if execute %}echo {{ output('z').summary | shell_quote }}{% endif %}\n",
+			})
+			if tt.name != "実行時だけ呼ぶ output" {
+				if err := os.Remove(filepath.Join(project, "nodes", "late.sh")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := prepareServer(t.Context(), project, "", ""); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("prepare error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestSampleCommentedEndpointsAreValid(t *testing.T) {
+	project := filepath.Join(t.TempDir(), "sample")
+	if err := initProject(project, strings.NewReader("\n\n\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "KATABIRA_WEBHOOK_TOKEN"} {
+		t.Setenv(name, "test")
+	}
+	configPath := filepath.Join(project, "katabira.yml")
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncommented := regexp.MustCompile(`(?m)^  # (- |  )`).ReplaceAllString(string(data), "  $1")
+	if err := os.WriteFile(configPath, []byte(uncommented), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	invocations := map[string]string{}
+	for _, ep := range server.endpoints {
+		invocations[ep.config.Path] = ep.config.Invocation
+	}
+	if len(server.endpoints) != 5 || invocations["/compare/gemini-claude/sync"] != invocationSync || invocations["/compare/gemini-claude/async"] != invocationAsync {
+		t.Fatalf("endpoints = %v", invocations)
 	}
 }

@@ -8,8 +8,11 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -191,4 +194,144 @@ func fieldJSONSchema(fields []outputField, kind string) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+// outputSchemaShape is the part of an output JSON Schema that output() needs:
+// each field's type and, for arrays, the type of its items.
+type outputSchemaShape struct {
+	Properties map[string]struct {
+		Type  string `json:"type"`
+		Items struct {
+			Type string `json:"type"`
+		} `json:"items"`
+	} `json:"properties"`
+}
+
+func parseOutputSchemaShape(schema string) (outputSchemaShape, error) {
+	var shape outputSchemaShape
+	if err := json.Unmarshal([]byte(schema), &shape); err != nil {
+		return shape, fmt.Errorf("output schema: %w", err)
+	}
+	return shape, nil
+}
+
+// outputPlaceholder is what output(id) returns while templates are prepared,
+// before node id has run. For a node with an output schema it is an object
+// with every field, optional ones included, set to the zero value of its type;
+// an array holds one zero item so that [0] does not fail. For a node
+// without a schema it is "".
+func outputPlaceholder(schema string) (any, error) {
+	if schema == "" {
+		return "", nil
+	}
+	shape, err := parseOutputSchemaShape(schema)
+	if err != nil {
+		return nil, err
+	}
+	value := map[string]any{}
+	for _, name := range slices.Sorted(maps.Keys(shape.Properties)) {
+		property := shape.Properties[name]
+		if property.Type == "array" {
+			item, err := zeroOutputValue(property.Items.Type)
+			if err != nil {
+				return nil, fmt.Errorf("output field %q: %w", name, err)
+			}
+			value[name] = []any{item}
+			continue
+		}
+		zero, err := zeroOutputValue(property.Type)
+		if err != nil {
+			return nil, fmt.Errorf("output field %q: %w", name, err)
+		}
+		value[name] = zero
+	}
+	return value, nil
+}
+
+func zeroOutputValue(fieldType string) (any, error) {
+	switch fieldType {
+	case "string":
+		return "", nil
+	case "integer":
+		return int64(0), nil
+	case "number":
+		return float64(0), nil
+	case "boolean":
+		return false, nil
+	}
+	return nil, fmt.Errorf("unsupported type %q", fieldType)
+}
+
+// decodeOutputValue is what output(id) returns once node id has succeeded.
+// For a node with an output schema it is an object holding every schema
+// field: integer fields are int64 so that templates print 3 rather than 3.0,
+// and optional fields missing from the output are nil. For a node without a
+// schema it is the output text.
+func decodeOutputValue(schema string, output json.RawMessage) (any, error) {
+	if schema == "" {
+		var text string
+		if err := json.Unmarshal(output, &text); err != nil {
+			return nil, fmt.Errorf("output: %w", err)
+		}
+		return text, nil
+	}
+	shape, err := parseOutputSchemaShape(schema)
+	if err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(output))
+	decoder.UseNumber()
+	var fields map[string]any
+	if err := decoder.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("output: %w", err)
+	}
+	value := map[string]any{}
+	for _, name := range slices.Sorted(maps.Keys(shape.Properties)) {
+		property := shape.Properties[name]
+		raw, ok := fields[name]
+		if !ok || raw == nil {
+			value[name] = nil
+			continue
+		}
+		if property.Type != "array" {
+			converted, err := convertOutputValue(property.Type, raw)
+			if err != nil {
+				return nil, fmt.Errorf("output field %q: %w", name, err)
+			}
+			value[name] = converted
+			continue
+		}
+		items, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("output field %q: not an array", name)
+		}
+		converted := make([]any, len(items))
+		for i, item := range items {
+			if converted[i], err = convertOutputValue(property.Items.Type, item); err != nil {
+				return nil, fmt.Errorf("output field %q[%d]: %w", name, i, err)
+			}
+		}
+		value[name] = converted
+	}
+	return value, nil
+}
+
+func convertOutputValue(fieldType string, raw any) (any, error) {
+	number, isNumber := raw.(json.Number)
+	switch {
+	case fieldType == "integer" && isNumber:
+		if integer, err := number.Int64(); err == nil {
+			return integer, nil
+		}
+		float, err := number.Float64()
+		if err != nil || float != math.Trunc(float) || float < math.MinInt64 || float >= math.MaxInt64 {
+			return nil, fmt.Errorf("not an integer within the int64 range: %s", number)
+		}
+		return int64(float), nil
+	case fieldType == "number" && isNumber:
+		return number.Float64()
+	case fieldType == "integer" || fieldType == "number":
+		return nil, fmt.Errorf("not a number")
+	}
+	return raw, nil
 }

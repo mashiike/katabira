@@ -21,7 +21,7 @@ The run's record files (`selection.json`, `state.json`, `nodes/<id>/result.json`
   - `config-version: v0` is required.
   - `name` and `profile` are top-level keys.
   - `nodes:` is a tree. Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`) set config. Other keys name the next directory or node under `nodes/`. An unknown `+` key is an error, and a path that matches no node logs a warning.
-  - `endpoints:` lists webhook paths, optional `methods`, an optional `tag`, an optional structured `input` schema, and a required `auth`. Missing `tag` selects all nodes; missing `input` accepts a free-form body.
+  - `endpoints:` lists webhook paths, optional `methods`, an optional `tag`, an optional structured `input` schema, a required `auth`, an optional `invocation` (`async` by default, or `sync`), and an optional `response` (`content-type` and a `body` template). Missing `tag` selects all nodes; missing `input` accepts a free-form body; missing `response` answers with an empty body, and a `response` needs both `body` and `content-type`.
   - `serve.read-timeout` (default `30s`) limits how long `serve` waits to read a whole request, including its body. Header reads are always limited to 10 seconds. Both apply to the local HTTP server; on Lambda each request arrives as one event.
   - `serve.max-concurrent-runs` (default 10) limits how many webhook runs one `serve` process executes at once. A request beyond the limit gets `429` after authentication and input validation, and no run is created; a slot is taken only after the body is read so that a slow client cannot hold one; runs are not queued, so a Lambda execution environment is not kept alive by waiting work. On Lambda, lambroutines takes the next invoke only after in-flight runs finish, so this limit does not cap total concurrency there.
   - `permissions.deny` holds project-wide deny rules.
@@ -67,17 +67,19 @@ From strongest to weakest:
 Node bodies are rendered with Gonja (`template.go`):
 
 - Two passes: parse (`execute` is false) records `ref()` calls as dependencies; execute (`execute` is true) renders again with real values.
-- Variables: `env`, `ref`, `selected`, `execute`, `run_id`.
+- Variables: `env`, `ref`, `output`, `selected`, `execute`, `run_id`.
+- `ref('id')` renders where node `id`'s result is stored; `output('id')` returns the result's `output` value. Both declare a dependency. With a schema, `output` is an object with every schema field (integers as `int64`, missing optional fields as `none`; `decodeOutputValue`); while dependencies are collected and at `serve` startup it holds zero values instead (`outputPlaceholder`), so indexing past `[0]` fails while preparing. A panic inside Gonja (such as `%` by zero) is returned as a render error by `renderTemplate`. A `ref()` or `output()` reached only through a branch on an output value is therefore not collected.
+- An endpoint's `response.body` is rendered by `renderEndpointResponseTemplate` with only `output`, `status`, and `run_id`; `env` and `ref` are left out so a response cannot reveal secrets or run paths.
 - `run --tag NAME` selects nodes with that tag before preparation. `selected('id')` tests membership, so a shared node can conditionally call `ref()` for only the selected upstream nodes. No tag selects all nodes.
-- `serve` prepares and validates every endpoint DAG at startup. It accepts valid requests with HTTP 202 and executes them asynchronously: goroutines locally, lambroutines internal extension on Lambda. Ridge bridges Lambda HTTP events. Run status (`accepted`, then `success`, `failed`, or `canceled`) is written to `run.json`. A request body larger than 10 MiB gets `413`.
+- `serve` prepares and validates every endpoint DAG at startup. An `async` endpoint accepts valid requests with HTTP 202 and executes them asynchronously: goroutines locally, lambroutines internal extension on Lambda. Its `response.body` is rendered before the run starts, so it may not use `output` or `status` (checked at startup). A `sync` endpoint runs inside the handler with the server context and answers when the run ends: `200` with `response.body` for `success` (a run with `skipped` nodes still succeeds), `500` for `failed`, and `503` for `canceled`; failed and canceled runs get an empty body. A client disconnect does not stop a sync run. On Lambda a sync run uses the invocation itself, so the function timeout limits it. Ridge bridges Lambda HTTP events. Run status (`accepted`, then `success`, `failed`, or `canceled`) is written to `run.json`. A request body larger than 10 MiB gets `413`.
 - SIGINT or SIGTERM cancels the context of `run` and `serve`. `serve` stops accepting requests (`503`) and cancels in-flight runs. A canceled run stops before its next node; a node that failed because of the cancellation is recorded as `canceled`, and `run.json` says `canceled` (`errRunCanceled`). A run whose nodes all finished before the signal keeps its own status. `--resume` runs canceled nodes again. A second signal exits at once. A panic inside a webhook run is recovered and recorded as `failed` so that it does not end the process.
 - Run artifacts default to `<project>/.katabira/runs/` locally and `/tmp/.katabira/runs/` on Lambda; `KATABIRA_RUNS_DIR` overrides the root (`runArtifactsDirectory`). `clean` removes the default directory as a whole; under `KATABIRA_RUNS_DIR` or on Lambda it removes only subdirectories that hold `selection.json` or `run.json`.
-- At execute time, a `ref()` to a node with no successful result in this run is an error.
+- At execute time, a `ref()` or `output()` to a node with no successful result in this run is an error.
 - Enabled control structures: `if`, `for`, `raw`, `set`. `include`, `extends`, `import`, and `macro` are intentionally disabled.
 - To keep literal `{{ }}` in a node body, wrap it in `{% raw %}`. The delimiters are not configurable.
-- The `shell_quote` filter quotes a value for `/bin/sh`.
+- The `shell_quote` filter quotes a value for `/bin/sh`. It passes an error value through, so an undefined value under it still fails the render.
 - Undefined variables are errors (`StrictUndefined`).
-- A failed `env()` or `ref()` call fails the render even if a filter such as `default` swallowed it (`callErrors`).
+- A failed `env()`, `ref()`, or `output()` call fails the render even if a filter such as `default` swallowed it (`callErrors`).
 
 ## Tool permissions
 

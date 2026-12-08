@@ -28,3 +28,30 @@ endpoints:
     auth:
       type: bearer
       token: "{{ env('KATABIRA_WEBHOOK_TOKEN') }}"
+
+  # Endpoints answer asynchronously by default: 202 with an empty body, and the
+  # run continues in the background. Uncomment the examples below to try the
+  # other settings.
+  #
+  # A sync endpoint waits for the run: 200 when it succeeds, 500 when it fails,
+  # and 503 when it is canceled. The body is empty unless response is set, and
+  # response.body is rendered only for a successful run.
+  # - path: /compare/gemini-claude/sync
+  #   methods: [POST]
+  #   tag: gemini-claude
+  #   invocation: sync
+  #   auth:
+  #     type: bearer
+  #     token: "{{ env('KATABIRA_WEBHOOK_TOKEN') }}"
+  #   response:
+  #     content-type: application/json
+  #     body: '{"run_id": {{ run_id | tojson }}, "status": "success"}'
+  #
+  # An async endpoint answers 202 at once; invocation: async is the default.
+  # - path: /compare/gemini-claude/async
+  #   methods: [POST]
+  #   tag: gemini-claude
+  #   invocation: async
+  #   auth:
+  #     type: bearer
+  #     token: "{{ env('KATABIRA_WEBHOOK_TOKEN') }}"
