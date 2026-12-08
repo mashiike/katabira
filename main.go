@@ -16,18 +16,20 @@ import (
 )
 
 type cli struct {
-	Init  initCmd  `cmd:"" help:"Create a project with a sample workflow."`
-	Run   runCmd   `cmd:"" help:"Run the workflow with a request from standard input."`
-	Serve serveCmd `cmd:"" help:"Serve webhook endpoints asynchronously."`
-	Graph graphCmd `cmd:"" help:"Draw the workflow dependency graph."`
-	Clean cleanCmd `cmd:"" help:"Remove generated run artifacts."`
-	Deps  depsCmd  `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
+	Init   initCmd   `cmd:"" help:"Create a project with a sample workflow."`
+	Run    runCmd    `cmd:"" help:"Run the workflow with a request from standard input."`
+	Serve  serveCmd  `cmd:"" help:"Serve webhook endpoints asynchronously."`
+	Graph  graphCmd  `cmd:"" help:"Draw the workflow dependency graph."`
+	Clean  cleanCmd  `cmd:"" help:"Remove generated run artifacts."`
+	Deps   depsCmd   `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
+	Skills skillsCmd `cmd:"" help:"Install skills for editing a katabira project with a coding agent."`
 }
 
 const cliDescription = `Run a project workflow of agent skills and shell nodes.
 
 Examples:
   katabira init my-project
+  katabira skills install --project my-project
   katabira graph --project my-project
   katabira graph synthesis --project my-project --depth 2
   katabira clean --project my-project --dry-run
@@ -70,6 +72,19 @@ type depsCmd struct {
 	Project  string   `default:"." help:"Project directory."`
 	Platform []string `help:"Platform to install, such as linux/arm64 (repeatable; default: this machine)."`
 	Update   []string `help:"Plugin to resolve again even if katabira.lock has it (repeatable)."`
+}
+
+type skillsCmd struct {
+	Install skillInstallCmd `cmd:"" help:"Install the bundled katabira project editing skill."`
+}
+
+type skillInstallCmd struct {
+	Project   string `default:"." help:"Katabira project directory."`
+	SkillsDir string `help:"Project-relative skills directory (default: .agents/skills; for Claude Code: .claude/skills)."`
+}
+
+func (c *skillInstallCmd) Run(runtime *cliRuntime) error {
+	return installProjectEditingSkill(c.Project, c.SkillsDir, runtime.stdout)
 }
 
 func (c *depsCmd) Help() string {

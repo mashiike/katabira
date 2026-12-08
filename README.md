@@ -22,12 +22,15 @@ go install github.com/mashiike/katabira@latest
 
 ```sh
 katabira init my-project
+katabira skills install --project my-project
 katabira graph --project my-project
 echo 'Compare these LLMs' | katabira run --project my-project
 echo 'Compare Gemini and Claude' | katabira run --project my-project --tag gemini-claude
 ```
 
 `init` asks for a project name, a default provider, and a model, and writes a sample that compares LLMs: `criteria` decides the comparison criteria and a report directory, `gemini`, `claude`, and `gpt` research it on separate branches, `synthesis` merges them, and `prepare-report` and `write-report` save a report under `reports/`. Set the API keys of the providers you use (`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) before running.
+
+`skills install` installs the skill that helps a coding agent edit your katabira project. It uses [skillsmith](https://github.com/Songmu/skillsmith) to install the skill in `<project>/.agents/skills/`. For Claude Code, use `--skills-dir .claude/skills`. Other agents can use `--skills-dir` with their project-level skills directory. The skill is bundled in the katabira binary, so its instructions match the installed CLI. This is separate from the `nodes/**/SKILL.md` files that katabira runs as workflow nodes. Existing skills are left untouched.
 
 To start the same workflow from a webhook:
 
@@ -43,6 +46,7 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
 | Command | What it does |
 |---|---|
 | `katabira init [dir]` | Create a sample project. |
+| `katabira skills install` | Install the bundled project editing skill. Flags: `--project` (default `.`), `--skills-dir` (default `.agents/skills`). |
 | `katabira run` | Read a request from standard input and run the workflow once. In a terminal, type one line; pipe a file for multi-line requests. Flags: `--project`, `--tag`, `--resume <run-id>`, `--profiles`, `--profile`. |
 | `katabira serve` | Serve the webhook endpoints in `katabira.yml`. Flags: `--project`, `--listen` (default `127.0.0.1:8080`), `--profiles`, `--profile`. |
 | `katabira graph [node]` | Draw the dependency graph, optionally around one node (`--depth`, default 2). |
