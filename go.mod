@@ -13,7 +13,7 @@ require (
 	github.com/coreequip/mermaidascii v0.3.1
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/fujiwara/ridge v0.14.0
-	github.com/go-jose/go-jose/v4 v4.1.4
+	github.com/go-jose/go-jose/v4 v4.1.6
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/go-plugin v1.8.0
 	github.com/mashiike/lambroutines v0.0.2
