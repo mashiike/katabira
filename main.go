@@ -16,14 +16,15 @@ import (
 )
 
 type cli struct {
-	Init     initCmd     `cmd:"" help:"Create a project with a sample workflow."`
-	Run      runCmd      `cmd:"" help:"Run the workflow with a request from standard input."`
-	Serve    serveCmd    `cmd:"" help:"Serve the webhook endpoints in katabira.yml."`
-	Graph    graphCmd    `cmd:"" help:"Draw the workflow dependency graph."`
-	Validate validateCmd `cmd:"" help:"Check the project as run and serve do before they start, without running nodes."`
-	Clean    cleanCmd    `cmd:"" help:"Remove generated run artifacts."`
-	Deps     depsCmd     `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
-	Skills   skillsCmd   `cmd:"" help:"Install skills for editing a katabira project with a coding agent."`
+	Version  kong.VersionFlag `help:"Print the version and quit."`
+	Init     initCmd          `cmd:"" help:"Create a project with a sample workflow."`
+	Run      runCmd           `cmd:"" help:"Run the workflow with a request from standard input."`
+	Serve    serveCmd         `cmd:"" help:"Serve the webhook endpoints in katabira.yml."`
+	Graph    graphCmd         `cmd:"" help:"Draw the workflow dependency graph."`
+	Validate validateCmd      `cmd:"" help:"Check the project as run and serve do before they start, without running nodes."`
+	Clean    cleanCmd         `cmd:"" help:"Remove generated run artifacts."`
+	Deps     depsCmd          `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
+	Skills   skillsCmd        `cmd:"" help:"Install skills for editing a katabira project with a coding agent."`
 }
 
 const cliDescription = `Run a project workflow of agent skills and shell nodes.
@@ -45,12 +46,12 @@ type initCmd struct {
 }
 
 type runCmd struct {
-	Project     string `default:"." help:"Project directory."`
-	Profiles    string `help:"Profiles YAML file or directory (default: <project>/profiles.yml)."`
-	Profile     string `help:"Profile name (default: katabira.yml profile or main)."`
-	Resume      string `help:"Resume a run ID, reusing successful node results."`
-	Tag         string `help:"Run only nodes carrying this tag."`
-	ContentType string `help:"Media type of the request, such as application/json, which makes input() return the JSON value (default: text)."`
+	Project  string `default:"." help:"Project directory."`
+	Profiles string `help:"Profiles YAML file or directory (default: <project>/profiles.yml)."`
+	Profile  string `help:"Profile name (default: katabira.yml profile or main)."`
+	Resume   string `help:"Resume a run ID, reusing successful node results."`
+	Tag      string `help:"Run only nodes carrying this tag."`
+	Input    string `help:"Format of the request: text (default) or json, which makes input() return the JSON value." placeholder:"text|json"`
 }
 
 type serveCmd struct {
@@ -103,7 +104,7 @@ func (c *initCmd) Help() string {
 }
 
 func (c *runCmd) Help() string {
-	return "Read a request from standard input, execute the selected nodes, and save run artifacts under .katabira/runs/. Omit --tag to run all nodes. In a terminal, type one line and press Enter. Pipe or redirect a file for multiline requests. Use --content-type application/json to pass a JSON request that input() returns as a JSON value. Use --resume to continue a previous run."
+	return "Read a request from standard input, execute the selected nodes, and save run artifacts under .katabira/runs/. Omit --tag to run all nodes. In a terminal, type one line and press Enter. Pipe or redirect a file for multiline requests. Use --input json to pass a JSON request that input() returns as a JSON value. Use --resume to continue a previous run."
 }
 
 func (c *serveCmd) Help() string {
@@ -138,7 +139,7 @@ func (c *runCmd) Run(runtime *cliRuntime) error {
 			return err
 		}
 	}
-	return runProjectWithTag(runtime.ctx, c.Project, input, runtime.stdout, c.Resume, c.Profiles, c.Profile, c.Tag, c.ContentType)
+	return runProjectWithTag(runtime.ctx, c.Project, input, runtime.stdout, c.Resume, c.Profiles, c.Profile, c.Tag, c.Input)
 }
 
 func (c *serveCmd) Run(runtime *cliRuntime) error {
@@ -242,6 +243,9 @@ func runMain(ctx context.Context, args []string) error {
 	return runCLI(ctx, args, os.Stdin, os.Stdout)
 }
 
+// exitCLI ends the process after --version or --help has printed.
+var exitCLI = os.Exit
+
 func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
@@ -252,6 +256,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 		kong.Description(cliDescription),
 		kong.ConfigureHelp(kong.HelpOptions{NoAppDescFormat: true}),
 		kong.Writers(stdout, os.Stderr),
+		kong.Vars{"version": "katabira " + version},
+		kong.Exit(exitCLI),
 	)
 	if err != nil {
 		return err

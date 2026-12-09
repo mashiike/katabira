@@ -23,10 +23,12 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 	}
 	reader := bufio.NewReader(input)
 	ask := func(label, fallback string) (string, error) {
-		if fallback == "" {
-			fmt.Fprintf(output, "%s: ", label)
-		} else {
-			fmt.Fprintf(output, "%s [%s]: ", label, fallback)
+		prompt := label + ": "
+		if fallback != "" {
+			prompt = label + " [" + fallback + "]: "
+		}
+		if _, err := io.WriteString(output, prompt); err != nil {
+			return "", err
 		}
 		line, err := reader.ReadString('\n')
 		if err != nil && err != io.EOF {
@@ -82,8 +84,8 @@ func initProject(path string, input io.Reader, output io.Writer) error {
 			return err
 		}
 	}
-	fmt.Fprintf(output, "Created %s\n", path)
-	return nil
+	_, err = fmt.Fprintf(output, "Created %s\n", path)
+	return err
 }
 
 // sampleProfiles returns a profiles.yml whose main profile configures every

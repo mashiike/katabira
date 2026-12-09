@@ -32,15 +32,15 @@ func installProjectEditingSkill(project, skillsDir string, output io.Writer) err
 	if err != nil {
 		return err
 	}
-	version := "v0.0.0"
+	buildVersion := "v0.0.0"
 	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
-		version = info.Main.Version
+		buildVersion = info.Main.Version
 	}
 	dest := filepath.Join(project, skillsDir)
 	result, err := skillsmith.CopySkills(source, dest, skillsmith.CopyOptions{
 		Mode:    skillsmith.ModeInstall,
 		Name:    "katabira",
-		Version: version,
+		Version: buildVersion,
 	})
 	if err != nil {
 		return err

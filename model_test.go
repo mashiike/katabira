@@ -182,7 +182,12 @@ func TestOllamaUsesChatEndpointAndNeverForwardsOpenAIKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)}}
-	for range llm.GenerateContent(t.Context(), req, false) {
+	var callErr error
+	for _, err := range llm.GenerateContent(t.Context(), req, false) {
+		callErr = err
+	}
+	if callErr == nil {
+		t.Fatal("the call succeeded, but the test server answers with an error status")
 	}
 	if path != "/v1/chat/completions" || authorization != "Bearer ollama" {
 		t.Fatalf("path=%q authorization=%q", path, authorization)

@@ -149,7 +149,11 @@ func TestRunSkillWriteToolHonorsProtection(t *testing.T) {
 	if got.Status != "success" {
 		t.Fatalf("result = %+v", got)
 	}
-	if models := *profileFromContext(ctx).builtProviders["gemini"].(fakeProvider).models; !slices.Equal(models, []string{"m"}) {
+	provider, ok := profileFromContext(ctx).builtProviders["gemini"].(fakeProvider)
+	if !ok {
+		t.Fatalf("built provider = %T, want fakeProvider", profileFromContext(ctx).builtProviders["gemini"])
+	}
+	if models := *provider.models; !slices.Equal(models, []string{"m"}) {
 		t.Fatalf("requested models = %v, want [m]", models)
 	}
 	var objectOutput struct {

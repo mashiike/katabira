@@ -75,7 +75,12 @@ func TestProfileResolvesOnlySelectedProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)}}
-	for range llm.GenerateContent(t.Context(), req, false) {
+	var callErr error
+	for _, err := range llm.GenerateContent(t.Context(), req, false) {
+		callErr = err
+	}
+	if callErr == nil {
+		t.Fatal("the call succeeded, but the test server answers with an error status")
 	}
 	if authorization != "Bearer profile-key" {
 		t.Fatalf("authorization = %q", authorization)

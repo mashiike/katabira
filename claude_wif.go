@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -54,12 +55,12 @@ type claudeWIFModel struct {
 func newClaudeWIFTokens(auth anthropicAuth) (*claudeWIFTokens, error) {
 	source := strings.ToLower(strings.TrimSpace(auth.Source))
 	if source == "" {
-		return nil, fmt.Errorf("Claude WIF requires auth.source (aws, github, gcloud)")
+		return nil, fmt.Errorf("auth.source is required for Claude WIF (aws, github, gcloud)")
 	}
 	ruleID := strings.TrimSpace(auth.FederationRuleID)
 	organizationID := strings.TrimSpace(auth.OrganizationID)
 	if ruleID == "" || organizationID == "" {
-		return nil, fmt.Errorf("Claude WIF requires auth.federation_rule_id and auth.organization_id")
+		return nil, fmt.Errorf("auth.federation_rule_id and auth.organization_id are required for Claude WIF")
 	}
 	identityToken, err := newClaudeIdentityTokenSource(source)
 	if err != nil {
@@ -146,7 +147,11 @@ func githubIdentityToken(ctx context.Context, rawURL, requestToken string, clien
 	if err != nil {
 		return "", fmt.Errorf("request GitHub Actions identity token: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Warn("close GitHub Actions identity token response", "error", err)
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("GitHub Actions identity token request failed: HTTP %d", resp.StatusCode)
 	}
@@ -193,7 +198,7 @@ func (tokens *claudeWIFTokens) accessToken(ctx context.Context) (string, error) 
 		return "", fmt.Errorf("exchange Claude WIF identity token: %w", err)
 	}
 	if credentials == nil || credentials.AccessToken == "" {
-		return "", fmt.Errorf("Claude WIF exchange returned no access token")
+		return "", fmt.Errorf("the Claude WIF exchange returned no access token")
 	}
 	tokens.credentials = credentials
 	return credentials.AccessToken, nil

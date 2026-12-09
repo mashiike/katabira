@@ -1,0 +1,7 @@
+# config file for the tagpr in git config format
+# See https://github.com/Songmu/tagpr for the settings.
+[tagpr]
+	vPrefix = true
+	releaseBranch = main
+	versionFile = version.go
+	release = draft

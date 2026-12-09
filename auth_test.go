@@ -211,7 +211,10 @@ func TestOIDCAuth(t *testing.T) {
 	if err := auth.Authenticate(requestWithAuthorization("Bearer " + issuer.token(t, claims(nil)))); !errors.Is(err, errAuthUnavailable) {
 		t.Fatalf("within the retry interval: err = %v, want errAuthUnavailable", err)
 	}
-	oidc := auth.(*oidcAuth)
+	oidc, ok := auth.(*oidcAuth)
+	if !ok {
+		t.Fatalf("authenticator = %T, want *oidcAuth", auth)
+	}
 	oidc.mu.Lock()
 	oidc.retryAt = time.Time{}
 	oidc.mu.Unlock()

@@ -12,11 +12,13 @@ katabira is at v0.0.0: the project file format (`config-version: v0`) and the ru
 
 ## Install
 
-katabira needs Go 1.26 or later.
+Download a binary for Linux or macOS (amd64 or arm64) from [GitHub Releases](https://github.com/mashiike/katabira/releases), or build it with Go 1.26 or later:
 
 ```sh
 go install github.com/mashiike/katabira@latest
 ```
+
+`katabira --version` prints the installed version.
 
 ## Quick start
 
@@ -48,7 +50,7 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
 |---|---|
 | `katabira init [dir]` | Create a sample project. |
 | `katabira skills install` | Install the bundled project editing skill. Flags: `--project` (default `.`), `--skills-dir` (default `.agents/skills`). |
-| `katabira run` | Read a request from standard input and run the workflow once. In a terminal, type one line; pipe a file for multi-line requests. Flags: `--project`, `--tag`, `--content-type` (for example `application/json`; default text), `--resume <run-id>`, `--profiles`, `--profile`. |
+| `katabira run` | Read a request from standard input and run the workflow once. In a terminal, type one line; pipe a file for multi-line requests. Flags: `--project`, `--tag`, `--input text\|json` (default `text`; `json` makes `input()` return the JSON value), `--resume <run-id>`, `--profiles`, `--profile`. |
 | `katabira serve` | Serve the webhook endpoints in `katabira.yml`. Flags: `--project`, `--listen` (default `127.0.0.1:8080`), `--profiles`, `--profile`. |
 | `katabira graph [node]` | Draw the dependency graph, optionally around one node (`--depth`, default 2). |
 | `katabira validate` | Check the project as `run` and `serve` do before they start, without running any node: templates, dependencies, schemas, node config, providers, plugins, and endpoints. It needs the same credentials and environment variables as `run` and `serve`. Flags: `--project`, `--profiles`, `--profile`. |
@@ -143,6 +145,17 @@ nodes:
 ```
 
 For a Skill node the schema is added to the agent's instruction; for both kinds the result is validated against it.
+
+A Skill node may instead declare its output in its own `SKILL.md`, with the same field list written as JSON in a `json output-schema` code fence. katabira removes the fence from the instruction and adds the JSON Schema built from it, as it does for a schema file. A node may declare its output in only one of the two places; its `config:` can still come from a schema file.
+
+````markdown
+```json output-schema
+[
+  {"name": "summary", "type": "string"},
+  {"name": "sources", "type": "array", "items": "string"}
+]
+```
+````
 
 ### profiles.yml
 
@@ -244,7 +257,7 @@ checksum:
 
 ## How a run works
 
-1. Read the request: standard input for `katabira run` (text, or JSON with `--content-type application/json`), the request body for `serve`. With `--tag NAME`, select only nodes carrying that tag; otherwise select every node.
+1. Read the request: standard input for `katabira run` (text, or JSON with `--input json`), the request body for `serve`. With `--tag NAME`, select only nodes carrying that tag; otherwise select every node.
 2. Render every node template once to collect `ref()` calls, build the DAG, and reject cycles.
 3. Run nodes one at a time in dependency order. A node whose upstream did not succeed is `skipped`.
 4. Save each node's result to `.katabira/runs/<run-id>/nodes/<id>/result.json`.
@@ -259,7 +272,7 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 |---|---|
 | `ref('id')` | Depend on node `id`. In a shell node it renders the path of the upstream `result.json`; in a Skill node it renders an ID that the `ReadNodeResult` tool accepts. |
 | `output('id')` | Depend on node `id` and use its `output` value: an object with every schema field when `id` has an output schema (integer fields are integers; optional fields that are missing are `none`), otherwise the JSON value the node wrote, such as an object or a string. |
-| `input()` | The run's request: an object with every field of the endpoint's `input` schema; without a schema, the JSON value of a request sent as `application/json` (or another `+json` type), and the text of any other request. `katabira run` reads standard input as text unless `--content-type application/json` is given. |
+| `input()` | The run's request: an object with every field of the endpoint's `input` schema; without a schema, the JSON value of a request sent as `application/json` (or another `+json` type), and the text of any other request. `katabira run` reads standard input as text unless `--input json` is given. |
 | `selected('id')` | Whether `id` is selected in this run, so a shared node can `ref()` or `output()` only the selected branches. |
 | `env('NAME', 'default')` | An environment variable. |
 | `execute` | `false` while dependencies are collected, `true` when the node runs. |
@@ -290,7 +303,7 @@ mkdir -p -- "$report_dir"
 jq -n --arg dir "$report_dir" '{status:"success", output:{report_dir:$dir}}' > "$KATABIRA_RESULT_FILE"
 ```
 
-A shell node reads the request with `input()`. For a JSON request (`--content-type application/json`, or a webhook sent as `application/json`):
+A shell node reads the request with `input()`. For a JSON request (`--input json`, or a webhook sent as `application/json`):
 
 ```sh
 #!/bin/sh
@@ -313,7 +326,7 @@ A node that runs longer than its `timeout` is stopped and recorded as `failed`, 
 
 ### Resuming
 
-`katabira run --resume <run-id>` continues a run: successful node results are reused, and every other node runs again. The run keeps the request and its content type; `--content-type` cannot be given with `--resume`. A run that `serve` started keeps its endpoint too: `--resume` decodes `input()` with that endpoint's `input` schema and fails if `katabira.yml` no longer has the endpoint. Pass the endpoint's tag with `--tag`. A run written in another run format is refused.
+`katabira run --resume <run-id>` continues a run: successful node results are reused, and every other node runs again. The run keeps the request and how it was read (`--input`), and `--input` cannot be given with `--resume`. A run that `serve` started keeps its endpoint too: `--resume` decodes `input()` with that endpoint's `input` schema and fails if `katabira.yml` no longer has the endpoint. Pass the endpoint's tag with `--tag`. A run written in another run format is refused.
 
 ### Interrupting
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 )
@@ -21,7 +22,11 @@ func cleanProject(project string, dryRun bool, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() {
+		if err := root.Close(); err != nil {
+			slog.Warn("close project directory", "error", err)
+		}
+	}()
 	for _, name := range []string{".katabira", filepath.Join(".katabira", "runs")} {
 		info, err := root.Lstat(name)
 		if os.IsNotExist(err) {

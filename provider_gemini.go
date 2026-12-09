@@ -104,7 +104,7 @@ func (p *geminiProvider) WebFetch(ctx context.Context, modelName, rawURL string)
 		}
 	}
 	if len(result.Sources) == 0 {
-		return webResult{}, fmt.Errorf("Gemini URL context did not retrieve %s", rawURL)
+		return webResult{}, fmt.Errorf("the Gemini URL context did not retrieve %s", rawURL)
 	}
 	return result, nil
 }

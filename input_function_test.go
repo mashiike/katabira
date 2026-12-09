@@ -24,19 +24,18 @@ func readDump(t *testing.T, path string) string {
 	return string(data)
 }
 
-func TestRunInputFollowsContentType(t *testing.T) {
+func TestRunInputFollowsInputFormat(t *testing.T) {
 	tests := []struct {
-		name        string
-		contentType string
-		stdin       string
-		want        string
+		name   string
+		format string
+		stdin  string
+		want   string
 	}{
 		{"指定なしは JSON でも文字列", "", `{"channel":"x"}`, `"{\"channel\":\"x\"}"`},
 		{"指定なしの数字も文字列", "", "123", `"123"`},
-		{"application/json は JSON の値", "application/json", `{"channel":"x"}`, `{"channel":"x"}`},
-		{"パラメータ付きの application/json", "application/json; charset=utf-8", `[1,2]`, `[1,2]`},
-		{"+json の型も JSON", "application/problem+json", `{"channel":"x"}`, `{"channel":"x"}`},
-		{"text/plain は文字列", "text/plain", "hello", `"hello"`},
+		{"text は文字列", "text", `{"channel":"x"}`, `"{\"channel\":\"x\"}"`},
+		{"json は JSON の値", "json", `{"channel":"x"}`, `{"channel":"x"}`},
+		{"json の配列", "json", `[1,2]`, `[1,2]`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -46,7 +45,7 @@ func TestRunInputFollowsContentType(t *testing.T) {
 				"katabira.yml": "config-version: v0\nname: test\n",
 				"nodes/a.sh":   inputDumpScript,
 			})
-			if err := runProjectWithTag(t.Context(), project, strings.NewReader(tt.stdin), io.Discard, "", "", "", "", tt.contentType); err != nil {
+			if err := runProjectWithTag(t.Context(), project, strings.NewReader(tt.stdin), io.Discard, "", "", "", "", tt.format); err != nil {
 				t.Fatal(err)
 			}
 			if got := readDump(t, dump); got != tt.want {
@@ -56,23 +55,25 @@ func TestRunInputFollowsContentType(t *testing.T) {
 	}
 }
 
-func TestRunRejectsInputThatIsNotItsContentType(t *testing.T) {
+func TestRunRejectsInputThatIsNotItsFormat(t *testing.T) {
 	project := writeProject(t, map[string]string{
 		"katabira.yml": "config-version: v0\nname: test\n",
 		"nodes/a.sh":   inputDumpScript,
 	})
-	err := runProjectWithTag(t.Context(), project, strings.NewReader("Compare these LLMs"), io.Discard, "", "", "", "", "application/json")
+	err := runProjectWithTag(t.Context(), project, strings.NewReader("Compare these LLMs"), io.Discard, "", "", "", "", "json")
 	if err == nil || !strings.Contains(err.Error(), "not valid JSON") {
 		t.Fatalf("run error = %v, want invalid JSON", err)
 	}
 	if _, err := os.Stat(filepath.Join(project, ".katabira", "runs")); !os.IsNotExist(err) {
 		t.Fatalf("runs directory: %v; a rejected input must not create a run", err)
 	}
-	if err := runProjectWithTag(t.Context(), project, strings.NewReader("x"), io.Discard, "", "", "", "", "json"); err == nil || !strings.Contains(err.Error(), "invalid content type") {
-		t.Fatalf("run error = %v, want invalid content type", err)
+	if err := runProjectWithTag(t.Context(), project, strings.NewReader("x"), io.Discard, "", "", "", "", "yaml"); err == nil || !strings.Contains(err.Error(), "--input must be text or json") {
+		t.Fatalf("run error = %v, want an unknown --input refused", err)
 	}
-	if err := runProjectWithTag(t.Context(), project, nil, io.Discard, "r1", "", "", "", "application/json"); err == nil || !strings.Contains(err.Error(), "--resume") {
-		t.Fatalf("run error = %v, want --content-type refused with --resume", err)
+	for _, format := range []string{"text", "json"} {
+		if err := runProjectWithTag(t.Context(), project, nil, io.Discard, "r1", "", "", "", format); err == nil || !strings.Contains(err.Error(), "--resume") {
+			t.Fatalf("run error = %v, want --input %s refused with --resume", err, format)
+		}
 	}
 }
 
@@ -85,7 +86,7 @@ func TestResumeKeepsInputMediaType(t *testing.T) {
 		"katabira.yml": "config-version: v0\nname: test\n",
 		"nodes/a.sh":   "if [ ! -e \"$KATABIRA_TEST_MARKER\" ]; then touch \"$KATABIRA_TEST_MARKER\"; exit 1; fi\n" + inputDumpScript,
 	})
-	if err := runProjectWithTag(t.Context(), project, strings.NewReader(`{"channel":"x"}`), io.Discard, "", "", "", "", "application/json"); err == nil {
+	if err := runProjectWithTag(t.Context(), project, strings.NewReader(`{"channel":"x"}`), io.Discard, "", "", "", "", "json"); err == nil {
 		t.Fatal("first run succeeded; a.sh fails once")
 	}
 	runID := onlyRunID(t, project)
@@ -99,12 +100,12 @@ func TestResumeKeepsInputMediaType(t *testing.T) {
 
 func TestInputFieldsWithoutSchemaAreReadWhenTheNodeRuns(t *testing.T) {
 	tests := []struct {
-		name        string
-		contentType string
-		stdin       string
-		want        string
+		name   string
+		format string
+		stdin  string
+		want   string
 	}{
-		{"JSON の項目は読める", "application/json", `{"channel":"x"}`, "x"},
+		{"JSON の項目は読める", "json", `{"channel":"x"}`, "x"},
 		{"項目のない値はノードの実行時に失敗する", "", `{"channel":"x"}`, ""},
 	}
 	for _, tt := range tests {
@@ -116,7 +117,7 @@ func TestInputFieldsWithoutSchemaAreReadWhenTheNodeRuns(t *testing.T) {
 				"nodes/a.sh": "printf '%s' {{ input().channel | shell_quote }} > \"$KATABIRA_TEST_DUMP\"\n" +
 					`printf '{"status":"success","output":"ok"}' > "$KATABIRA_RESULT_FILE"` + "\n",
 			})
-			err := runProjectWithTag(t.Context(), project, strings.NewReader(tt.stdin), io.Discard, "", "", "", "", tt.contentType)
+			err := runProjectWithTag(t.Context(), project, strings.NewReader(tt.stdin), io.Discard, "", "", "", "", tt.format)
 			if tt.want == "" {
 				if err == nil || strings.Contains(err.Error(), "prepare") {
 					t.Fatalf("run error = %v; reading a field that is not there must fail when the node runs, not while preparing", err)
@@ -220,14 +221,14 @@ func TestEndpointInputFieldsWithoutSchemaPassStartup(t *testing.T) {
 	server.close()
 }
 
-func TestRunCLIPassesContentType(t *testing.T) {
+func TestRunCLIPassesInputFormat(t *testing.T) {
 	dump := filepath.Join(t.TempDir(), "dump")
 	t.Setenv("KATABIRA_TEST_DUMP", dump)
 	project := writeProject(t, map[string]string{
 		"katabira.yml": "config-version: v0\nname: test\n",
 		"nodes/a.sh":   inputDumpScript,
 	})
-	args := []string{"run", "--project", project, "--content-type", "application/json"}
+	args := []string{"run", "--project", project, "--input", "json"}
 	if err := runCLI(t.Context(), args, strings.NewReader(`{"channel":"x"}`), io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +245,7 @@ func TestInputCallsReturnFreshValues(t *testing.T) {
 		"nodes/a.sh":   "{% if execute %}# {{ input().reverse() }}{% endif %}\n" + `printf '{"status":"success","output":"a"}' > "$KATABIRA_RESULT_FILE"` + "\n",
 		"nodes/b.sh":   "# {{ ref('a') }}\n" + inputDumpScript,
 	})
-	if err := runProjectWithTag(t.Context(), project, strings.NewReader(`[1,2,3]`), io.Discard, "", "", "", "", "application/json"); err != nil {
+	if err := runProjectWithTag(t.Context(), project, strings.NewReader(`[1,2,3]`), io.Discard, "", "", "", "", "json"); err != nil {
 		t.Fatal(err)
 	}
 	if got := readDump(t, dump); got != `[1,2,3]` {

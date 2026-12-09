@@ -31,11 +31,11 @@ type nodeSchema struct {
 }
 
 type outputField struct {
-	Name        string `yaml:"name"`
-	Type        string `yaml:"type"`
-	Items       string `yaml:"items"`
-	Description string `yaml:"description"`
-	Required    *bool  `yaml:"required"`
+	Name        string `yaml:"name" json:"name"`
+	Type        string `yaml:"type" json:"type"`
+	Items       string `yaml:"items" json:"items"`
+	Description string `yaml:"description" json:"description"`
+	Required    *bool  `yaml:"required" json:"required"`
 }
 
 var scalarOutputTypes = map[string]bool{"string": true, "number": true, "integer": true, "boolean": true}
@@ -78,7 +78,9 @@ func fileExists(path string) (bool, error) {
 
 // loadNodeSchemas reads every .yml and .yaml file under nodes/ outside Skill
 // directories. It sets each listed node's SchemaConfig from config: and, when
-// output: is present, Schema to the JSON Schema built from its fields.
+// output: is present, Schema to the JSON Schema built from its fields. It
+// runs after loadNodeSources, so a Skill node whose SKILL.md already declared
+// an output-schema fence is refused here.
 func loadNodeSchemas(project string, nodes map[string]*node) error {
 	root := filepath.Join(project, "nodes")
 	definedIn := map[string]string{}
@@ -131,6 +133,9 @@ func loadNodeSchemas(project string, nodes map[string]*node) error {
 			}
 			if len(entry.Output) == 0 {
 				continue
+			}
+			if n.Schema != "" {
+				return fmt.Errorf("%s: node %q already declares its output in SKILL.md", rel, entry.Name)
 			}
 			schema, err := outputJSONSchema(entry.Output)
 			if err != nil {

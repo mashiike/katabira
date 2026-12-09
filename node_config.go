@@ -135,15 +135,12 @@ func mergeNodeConfigs(configs ...nodeConfig) nodeConfig {
 	return merged
 }
 
-// resolveNodeConfigs sets Config on every node. The order from weakest to
+// resolveNodeConfigsFor sets Config on every node. The order from weakest to
 // strongest is the profile default, katabira.yml nodes: from the root down to
-// the node, the schema file's config:, and SKILL.md frontmatter. A Skill node
-// must end with both a provider and a model, and when a profile is selected
-// the provider must be configured in it.
-func resolveNodeConfigs(nodes map[string]*node, tree *nodeConfigTree, profile *selectedProfile) error {
-	return resolveNodeConfigsFor(nodes, tree, profile, func(*node) bool { return true })
-}
-
+// the node, the schema file's config:, and SKILL.md frontmatter. Nodes for
+// which validate returns true must, when they are Skill nodes, end with both a
+// provider and a model, and when a profile is selected the provider must be
+// configured in it.
 func resolveNodeConfigsFor(nodes map[string]*node, tree *nodeConfigTree, profile *selectedProfile, validate func(*node) bool) error {
 	if tree == nil {
 		tree = &nodeConfigTree{}

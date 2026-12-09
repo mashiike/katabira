@@ -119,7 +119,11 @@ func TestCLIAcceptsGoRunSeparator(t *testing.T) {
 func TestContextReaderReturnsWhenCanceled(t *testing.T) {
 	t.Parallel()
 	pr, pw := io.Pipe()
-	defer pw.Close()
+	defer func() {
+		if err := pw.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -134,5 +138,25 @@ func TestContextReaderReturnsWhenCanceled(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("read did not return after cancellation")
+	}
+}
+
+func TestCLIPrintsVersion(t *testing.T) {
+	type exited struct{ code int }
+	saved := exitCLI
+	t.Cleanup(func() { exitCLI = saved })
+	exitCLI = func(code int) { panic(exited{code}) }
+	var out strings.Builder
+	func() {
+		var runErr error
+		defer func() {
+			if recovered := recover(); recovered != (exited{0}) {
+				t.Fatalf("exit = %v (runCLI returned %v), want exit 0 after printing the version", recovered, runErr)
+			}
+		}()
+		runErr = runCLI(t.Context(), []string{"--version"}, strings.NewReader(""), &out)
+	}()
+	if got := strings.TrimSpace(out.String()); got != "katabira "+version {
+		t.Fatalf("--version printed %q, want %q", got, "katabira "+version)
 	}
 }

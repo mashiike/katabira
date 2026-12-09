@@ -76,8 +76,12 @@ func TestBedrockProfileSelectsAWSAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.(*bedrockProvider).cfg.Region != "us-east-1" {
-		t.Fatalf("region = %q", p.(*bedrockProvider).cfg.Region)
+	bedrock, ok := p.(*bedrockProvider)
+	if !ok {
+		t.Fatalf("provider = %T, want *bedrockProvider", p)
+	}
+	if bedrock.cfg.Region != "us-east-1" {
+		t.Fatalf("region = %q", bedrock.cfg.Region)
 	}
 	if _, err := providerFromYAML(t, "bedrock", "auth: {type: api_key}\nregion: us-east-1\n"); err == nil || !strings.Contains(err.Error(), "auth.type: aws") {
 		t.Fatalf("invalid Bedrock auth error = %v", err)

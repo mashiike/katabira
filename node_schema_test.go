@@ -182,3 +182,121 @@ func TestResolveYAMLPath(t *testing.T) {
 		})
 	}
 }
+
+func TestSkillOutputSchemaFence(t *testing.T) {
+	t.Parallel()
+	fence := "```json output-schema\n[{\"name\": \"summary\", \"type\": \"string\"}]\n```\n"
+	skill := "---\nname: a\ndescription: d\n---\nbefore\n%s\nafter\n"
+	withFence := strings.Replace(skill, "%s", fence, 1)
+	tests := []struct {
+		name       string
+		files      map[string]string
+		wantErr    string
+		wantSchema bool
+	}{
+		{
+			name:       "フェンスの出力定義が使われ、本文からは消える",
+			files:      map[string]string{"nodes/a/SKILL.md": withFence},
+			wantSchema: true,
+		},
+		{
+			name:  "フェンスがなければ出力定義もない",
+			files: map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json\n[]\n```\n", 1)},
+		},
+		{
+			name: "スキーマファイルの config だけなら併用できる",
+			files: map[string]string{
+				"nodes/a/SKILL.md": withFence,
+				"nodes/schema.yml": "nodes:\n  - name: a\n    config:\n      tags: [x]\n",
+			},
+			wantSchema: true,
+		},
+		{
+			name: "スキーマファイルにも output があればエラー",
+			files: map[string]string{
+				"nodes/a/SKILL.md": withFence,
+				"nodes/schema.yml": "nodes:\n  - name: a\n    output:\n      - {name: x, type: string}\n",
+			},
+			wantErr: "already declares its output in SKILL.md",
+		},
+		{
+			name:    "知らないキー",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\n[{\"name\": \"s\", \"type\": \"string\", \"format\": \"x\"}]\n```\n", 1)},
+			wantErr: "unknown field",
+		},
+		{
+			name:    "フィールドが空",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\n[]\n```\n", 1)},
+			wantErr: "the field list is empty",
+		},
+		{
+			name:    "フラットでない型",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\n[{\"name\": \"s\", \"type\": \"object\"}]\n```\n", 1)},
+			wantErr: "type must be",
+		},
+		{
+			name:    "フィールドの後ろに閉じ括弧が余る",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\n[{\"name\": \"s\", \"type\": \"string\"}]]\n```\n", 1)},
+			wantErr: "unexpected data after the field list",
+		},
+		{
+			name:    "フィールドの後ろに別の値",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\n[{\"name\": \"s\", \"type\": \"string\"}] {}\n```\n", 1)},
+			wantErr: "unexpected data after the field list",
+		},
+		{
+			name:    "null",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\nnull\n```\n", 1)},
+			wantErr: "the field list is empty",
+		},
+		{
+			name:    "フェンスが2つ",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", fence+fence, 1)},
+			wantErr: "more than one",
+		},
+		{
+			name:    "閉じていないフェンス",
+			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\n[]\n", 1)},
+			wantErr: "unterminated",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			project := writeProject(t, tt.files)
+			nodes, err := discover(project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = loadNodeSources(nodes)
+			if err == nil {
+				err = loadNodeSchemas(project, nodes)
+			}
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := nodes["a"]
+			if got := n.Schema != ""; got != tt.wantSchema {
+				t.Fatalf("schema set = %v, want %v", got, tt.wantSchema)
+			}
+			if !tt.wantSchema {
+				return
+			}
+			if err := validateOutput(n.Schema, json.RawMessage(`{"summary":"ok"}`)); err != nil {
+				t.Errorf("valid output rejected: %v", err)
+			}
+			if err := validateOutput(n.Schema, json.RawMessage(`{"summary":1}`)); err == nil {
+				t.Error("output of the wrong type was accepted")
+			}
+			if n.Source != "before\n\nafter\n" {
+				t.Errorf("source = %q, want the fence removed", n.Source)
+			}
+		})
+	}
+}

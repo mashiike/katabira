@@ -62,7 +62,7 @@ func newAnthropicProvider(_ context.Context, settings renderedSettings) (provide
 		return &anthropicProvider{apiKey: s.Auth.APIKey, baseURL: s.BaseURL}, nil
 	case "wif":
 		if s.BaseURL != "" {
-			return nil, fmt.Errorf("Claude WIF does not support base_url")
+			return nil, fmt.Errorf("base_url is not supported with Claude WIF")
 		}
 		tokens, err := newClaudeWIFTokens(s.Auth)
 		if err != nil {
@@ -150,7 +150,7 @@ func (p *anthropicProvider) callWebTool(ctx context.Context, modelName, prompt s
 		}
 	}
 	if !used {
-		return webResult{}, fmt.Errorf("Claude did not use its %s tool", usedType)
+		return webResult{}, fmt.Errorf("the Claude model did not use its %s tool", usedType)
 	}
 	result.Content = text.String()
 	return result, nil

@@ -371,7 +371,7 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 	if lambroutines.OnLambdaRuntime() {
 		extension, err = lambroutines.Start(lambroutines.WithContext(ctx))
 		if err != nil {
-			return fmt.Errorf("Lambda extension: %w", err)
+			return fmt.Errorf("lambda extension: %w", err)
 		}
 	}
 	var work sync.WaitGroup

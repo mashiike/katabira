@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -111,7 +112,11 @@ func fetchWebWithClient(ctx context.Context, rawURL string, client *http.Client)
 	if err != nil {
 		return webResult{}, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Warn("close WebFetch response", "url", rawURL, "error", err)
+		}
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return webResult{}, fmt.Errorf("WebFetch HTTP %d for %s", resp.StatusCode, rawURL)
 	}

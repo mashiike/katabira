@@ -106,7 +106,7 @@ func startTestPlugin(t *testing.T, launch pluginLaunch, p pluginDeclaration, set
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := built.(io.Closer).Close(); err != nil {
+		if err := closePluginProvider(t, built); err != nil {
 			t.Error(err)
 		}
 	})
@@ -292,6 +292,17 @@ func pluginProcessRunning(t *testing.T, path string) bool {
 	return true
 }
 
+// closePluginProvider closes a provider started from a plugin, failing the
+// test when the provider does not hold a process to close.
+func closePluginProvider(t *testing.T, built provider) error {
+	t.Helper()
+	closer, ok := built.(io.Closer)
+	if !ok {
+		t.Fatalf("plugin provider %T does not implement io.Closer", built)
+	}
+	return closer.Close()
+}
+
 func TestPluginProviderStopsTheProcess(t *testing.T) {
 	t.Parallel()
 	project := t.TempDir()
@@ -306,7 +317,7 @@ func TestPluginProviderStopsTheProcess(t *testing.T) {
 	if !running() {
 		t.Fatal("plugin process is not running after start")
 	}
-	if err := built.(io.Closer).Close(); err != nil {
+	if err := closePluginProvider(t, built); err != nil {
 		t.Fatal(err)
 	}
 	if running() {
@@ -443,7 +454,7 @@ func TestPluginLaunchExecutableFromLock(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := built.(io.Closer).Close(); err != nil {
+				if err := closePluginProvider(t, built); err != nil {
 					t.Fatal(err)
 				}
 				return

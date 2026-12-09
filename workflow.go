@@ -227,6 +227,15 @@ func loadNodeSources(nodes map[string]*node) error {
 			if meta.Name != n.ID || meta.Description == "" {
 				return fmt.Errorf("%s: name must match directory and description is required", n.Path)
 			}
+			fields, body, found, err := splitSkillOutputSchema(body)
+			if err != nil {
+				return fmt.Errorf("%s: %w", n.Path, err)
+			}
+			if found {
+				if n.Schema, err = outputJSONSchema(fields); err != nil {
+					return fmt.Errorf("%s: output-schema: %w", n.Path, err)
+				}
+			}
 			n.Meta, n.Source = meta, body
 			n.Description = meta.Description
 			tokens, err := splitRuleList(meta.AllowedTools)
@@ -314,6 +323,63 @@ func splitSkill(source string) (skillMeta, string, error) {
 		return meta, "", fmt.Errorf("frontmatter: %w (top-level keys are those of the Agent Skills specification; katabira settings go under metadata as strings)", err)
 	}
 	return meta, source[end+5:], nil
+}
+
+// printRunProgress writes one line of run progress, such as a node's status,
+// to stdout. A failed write does not stop the run; it is logged instead.
+func printRunProgress(stdout io.Writer, format string, args ...any) {
+	if _, err := fmt.Fprintf(stdout, format, args...); err != nil {
+		slog.Warn("write run progress", "error", err)
+	}
+}
+
+// skillOutputSchemaFence opens the code fence in a SKILL.md body that holds
+// the node's output fields, the same list a schema file gives under output:.
+const skillOutputSchemaFence = "```json output-schema"
+
+// splitSkillOutputSchema removes the output-schema fence from a SKILL.md body
+// and returns its fields and the rest of the body. found is false, and the
+// body is returned unchanged, when the body has no such fence. It returns an
+// error when the body has more than one fence, the fence is not closed, or
+// the fence does not hold one non-empty JSON list of output fields.
+func splitSkillOutputSchema(body string) (fields []outputField, rest string, found bool, err error) {
+	lines := strings.SplitAfter(body, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) != skillOutputSchemaFence {
+			continue
+		}
+		if start >= 0 {
+			return nil, "", false, fmt.Errorf("more than one %s fence", skillOutputSchemaFence)
+		}
+		start = i
+	}
+	if start < 0 {
+		return nil, body, false, nil
+	}
+	end := -1
+	for i := start + 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "```" {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return nil, "", false, fmt.Errorf("unterminated %s fence", skillOutputSchemaFence)
+	}
+	decoder := json.NewDecoder(strings.NewReader(strings.Join(lines[start+1:end], "")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&fields); err != nil {
+		return nil, "", false, fmt.Errorf("output-schema: %w", err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, "", false, fmt.Errorf("output-schema: unexpected data after the field list")
+	}
+	if len(fields) == 0 {
+		return nil, "", false, fmt.Errorf("output-schema: the field list is empty")
+	}
+	rest = strings.Join(lines[:start], "") + strings.Join(lines[end+1:], "")
+	return fields, rest, true, nil
 }
 
 func topoOrder(nodes map[string]*node) ([]string, error) {
@@ -407,18 +473,6 @@ func loadProjectConfig(project string) (projectConfig, error) {
 	return cfg, nil
 }
 
-func runProject(ctx context.Context, project string, input io.Reader, stdout io.Writer) error {
-	return runProjectWithResume(ctx, project, input, stdout, "")
-}
-
-func runProjectWithResume(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID string) error {
-	return runProjectWithOptions(ctx, project, input, stdout, resumeID, "", "")
-}
-
-func runProjectWithOptions(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName string) error {
-	return runProjectWithTag(ctx, project, input, stdout, resumeID, profilesPath, profileName, "", "")
-}
-
 // preparedProject is a project ready to run the nodes selected by tag. For a
 // run that comes from an endpoint, endpoint is its path and inputSchema the
 // JSON Schema of its input; both are "" for katabira run.
@@ -442,18 +496,20 @@ func newRunID() (string, error) {
 	return time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(nonce[:]), nil
 }
 
-// runProjectWithTag runs the nodes selected by tag once. contentType is the
-// media type of input given with run --content-type; with a JSON media type
-// input must be JSON. A resumed run reuses the media type it was started with.
-func runProjectWithTag(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName, tag, contentType string) error {
+// runProjectWithTag runs the nodes selected by tag once. inputFormat is run
+// --input: "text" or "" reads input as text, and "json" as JSON, which must
+// then be valid. A resumed run reuses the format it was started with.
+func runProjectWithTag(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName, tag, inputFormat string) error {
 	mediaType := ""
-	if contentType != "" {
-		if resumeID != "" {
-			return fmt.Errorf("--content-type cannot be used with --resume; a resumed run keeps the content type it was started with")
-		}
-		if mediaType = inputMediaType(contentType); mediaType == "" {
-			return fmt.Errorf("invalid content type %q", contentType)
-		}
+	switch inputFormat {
+	case "", "text":
+	case "json":
+		mediaType = "application/json"
+	default:
+		return fmt.Errorf("--input must be text or json, got %q", inputFormat)
+	}
+	if inputFormat != "" && resumeID != "" {
+		return fmt.Errorf("--input cannot be used with --resume; a resumed run keeps the input format it was started with")
 	}
 	runID := resumeID
 	endpoint, inputSchema := "", ""
@@ -607,7 +663,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			return nil, fmt.Errorf("stdin is empty")
 		}
 		if isJSONMediaType(mediaType) && !json.Valid(body) {
-			return nil, fmt.Errorf("input is not valid JSON for content type %s", mediaType)
+			return nil, fmt.Errorf("input is labeled %s but is not valid JSON", mediaType)
 		}
 		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
 			return nil, err
@@ -684,7 +740,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 	}
 	for _, id := range order {
 		if err := ctx.Err(); err != nil {
-			fmt.Fprintf(stdout, "run: %s\n", runDir)
+			printRunProgress(stdout, "run: %s\n", runDir)
 			if cause := context.Cause(ctx); errors.Is(cause, errRunTimedOut) {
 				slog.Error("run timed out", "run_id", runID, "error", cause)
 				return nil, cause
@@ -694,7 +750,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		}
 		if state.NodeStatus[id] == "success" {
 			slog.Info("node reused", "run_id", runID, "node", id)
-			fmt.Fprintf(stdout, "%s: reused\n", id)
+			printRunProgress(stdout, "%s: reused\n", id)
 			continue
 		}
 		n := nodes[id]
@@ -756,13 +812,13 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			return nil, err
 		}
 		logNodeResult(runID, id, n.Kind, result, time.Since(started), blocked)
-		fmt.Fprintf(stdout, "%s: %s\n", id, result.Status)
+		printRunProgress(stdout, "%s: %s\n", id, result.Status)
 		if len(changedProtected) > 0 {
-			fmt.Fprintf(stdout, "run: %s\n", runDir)
+			printRunProgress(stdout, "run: %s\n", runDir)
 			return nil, fmt.Errorf("node %s changed protected files (%s); workflow stopped", id, strings.Join(changedProtected, ", "))
 		}
 	}
-	fmt.Fprintf(stdout, "run: %s\n", runDir)
+	printRunProgress(stdout, "run: %s\n", runDir)
 	if cause := context.Cause(ctx); errors.Is(cause, errRunTimedOut) {
 		slog.Error("run timed out", "run_id", runID, "error", cause)
 		return nil, cause
@@ -921,7 +977,11 @@ func runShell(ctx context.Context, project, nodeDir, script, schema string) node
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
-	defer trace.Close()
+	defer func() {
+		if err := trace.Close(); err != nil {
+			slog.Warn("close shell trace", "node_dir", nodeDir, "error", err)
+		}
+	}()
 	cmd.Stdout, cmd.Stderr = trace, trace
 	if err := cmd.Run(); err != nil {
 		return nodeResult{Status: "failed", Remarks: "shell: " + err.Error()}
