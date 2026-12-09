@@ -12,13 +12,18 @@ katabira is at v0.0.0: the project file format (`config-version: v0`) and the ru
 
 ## Install
 
-Download a binary for Linux or macOS (amd64 or arm64) from [GitHub Releases](https://github.com/mashiike/katabira/releases), or build it with Go 1.26 or later:
+Download a release binary for Linux or macOS (amd64 or arm64) from [GitHub Releases](https://github.com/mashiike/katabira/releases). Each release has one archive per platform, named `katabira_<version>_<os>_<arch>.tar.gz`, and a `checksums.txt` with their SHA-256 sums.
 
 ```sh
-go install github.com/mashiike/katabira/cmd/katabira@latest
+VERSION=v0.1.0   # the release to install
+OS=linux         # linux or darwin
+ARCH=amd64       # amd64 or arm64
+curl -fsSLO "https://github.com/mashiike/katabira/releases/download/${VERSION}/katabira_${VERSION}_${OS}_${ARCH}.tar.gz"
+tar -xzf "katabira_${VERSION}_${OS}_${ARCH}.tar.gz" katabira
+sudo install katabira /usr/local/bin/katabira
 ```
 
-`katabira --version` prints the installed version.
+Compare the archive's SHA-256 with its line in the release's `checksums.txt` before installing. `katabira --version` prints the installed version.
 
 ## Quick start
 
