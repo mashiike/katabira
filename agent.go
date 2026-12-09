@@ -1,4 +1,4 @@
-package main
+package katabira
 
 import (
 	"context"
@@ -19,7 +19,7 @@ import (
 	"google.golang.org/genai"
 )
 
-//go:generate go run go.uber.org/mock/mockgen@v0.6.0 -destination=llm_mock_test.go -package=main google.golang.org/adk/v2/model LLM
+//go:generate go run go.uber.org/mock/mockgen@v0.6.0 -destination=llm_mock_test.go -package=katabira google.golang.org/adk/v2/model LLM
 
 type readNodeArgs struct {
 	NodeExecutionID string `json:"node_execution_id"`

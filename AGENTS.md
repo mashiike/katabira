@@ -9,6 +9,8 @@ katabira is a Go CLI that runs a workflow as a DAG of nodes:
 - Skill nodes: `nodes/**/SKILL.md`, run as LLM agents with Google ADK.
 - Shell nodes: `nodes/**/*.sh`, run with `/bin/sh`.
 
+The code lives in the root package `katabira`, which exports only `Run` (the whole command line). `cmd/katabira/main.go` sets up signal handling and calls it; keep other identifiers unexported.
+
 Nodes depend on each other through `{{ ref('id') }}` in their templates. Each run writes its artifacts to `.katabira/runs/<run-id>/`, and each node's result goes to `nodes/<id>/result.json` inside that directory. A result stores text in `raw`. On success, `output` is a validated object when the node declares an output schema and otherwise the JSON value the node wrote, unchanged.
 
 The run's record files (`selection.json`, `state.json`, `nodes/<id>/result.json`, and `run.json` under `serve`) carry `run-format-version` (currently `v0`, the `runFormatVersion` constant in `workflow.go`). `run --resume` refuses a run when `selection.json` is missing, or when `selection.json` or any saved `result.json` has no version or a different one, so a run written in an older format is never reused. A node without `result.json` is run again as before. The version stands for the layout of the whole run directory. While katabira is at v0, raise it only when the user explicitly asks; from v1 on, raise it whenever the files a run writes or their shapes change.
@@ -53,7 +55,7 @@ A plugin is an executable `katabira-plugin-<name>` started with hashicorp/go-plu
 - `pkg/katabiraplugin` is public: the handshake, the `Provider` interface for plugin authors with `ServeProvider`, and `ProviderConnection` for katabira. `pluginpb/katabira_plugin_v1.proto` is the wire protocol; regenerate with `go generate ./pkg/katabiraplugin/pluginpb` (the file name is also its name in the global protobuf registry, so keep it specific). Model requests and responses travel as JSON of ADK's types, and settings as `renderedSettings.encodeJSON`, sent in `Configure`, which a plugin accepts only once. `ServeProvider` recovers panics per call. Raise `katabiraplugin.ProtocolVersion` when the protocol changes incompatibly.
 - `deps.go` resolves GitHub releases into `katabira.lock` and installs executables. Asset names end in `_<GOOS>_<GOARCH>.tar.gz`; exactly one `checksums.txt` or `*_checksums.txt` is required; two assets for one platform are an error. Only the regular file `katabira-plugin-<name>` at the archive root is extracted, into a staging directory that is renamed into place with a `.verified` marker holding the source and asset sha256, so an executable directory exists only with a verified executable. `deps` reinstalls, and `run`/`serve` refuse, an executable directory whose marker does not match `katabira.lock`. The token is sent only to the API host, including across redirects.
 - `plugin_host.go` starts plugins from `selectedProfile` registrations (`pluginLaunch`), after `lookupRegistration` finds no built-in provider. It checks the lock's `declaration-hash`, the locked version, the `.verified` marker, and that the executable for `currentPlatform()` is a regular file (`verifiedExecutable`). `serve` refuses local plugins. A plugin gets `bashProcessEnv(nil, ...)` only (`SkipHostEnv`), so credentials reach it only through settings.
-- `ServeProvider` exits the plugin when its parent changes, so a plugin built with the package does not outlive a killed katabira. `main` calls `plugin.CleanupClients` before exiting.
+- `ServeProvider` exits the plugin when its parent changes, so a plugin built with the package does not outlive a killed katabira. `Run` calls `plugin.CleanupClients` before returning.
 
 ## Endpoint authentication
 
@@ -128,7 +130,7 @@ golangci-lint run
 
 - `llm_mock_test.go` is generated with gomock (`go generate`; see the directive in `agent.go`). Tests drive agents with this mock, so no API keys are needed.
 - `katabira validate` (`validate.go`) runs `prepareProject` without a tag and, when there are endpoints, `prepareServer`, without running nodes.
-- For an end-to-end check without an LLM, run a project that has only shell nodes: `echo hi | go run . run --project <dir>`.
+- For an end-to-end check without an LLM, run a project that has only shell nodes: `echo hi | go run ./cmd/katabira run --project <dir>`.
 - Runs that call a real LLM need provider credentials. If you cannot run one, say so in your report.
 
 ## Security review findings

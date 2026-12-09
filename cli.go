@@ -1,4 +1,6 @@
-package main
+// Package katabira runs a workflow written as a DAG of Skill and shell nodes.
+// The katabira command in cmd/katabira calls Run.
+package katabira
 
 import (
 	"bufio"
@@ -7,9 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 
 	"github.com/alecthomas/kong"
 	"github.com/hashicorp/go-plugin"
@@ -223,24 +223,21 @@ func terminalRunInput(terminal, input io.Reader, prompt io.Writer) (io.Reader, e
 	return strings.NewReader(line), nil
 }
 
-func main() {
+// Run runs the katabira command line. args are the command-line arguments
+// without the program name. Run reads requests from standard input, writes
+// results to standard output, and logs JSON to standard error. Canceling ctx
+// cancels the command the way SIGINT does. Run stops the plugin processes it
+// started before returning, and returns the process exit code: 0 on success
+// and 1 on failure. --version and --help end the process after printing.
+func Run(ctx context.Context, args []string) int {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-ctx.Done()
-		stop()
-	}()
-	err := runMain(ctx, os.Args[1:])
-	stop()
+	err := runCLI(ctx, args, os.Stdin, os.Stdout)
 	plugin.CleanupClients()
 	if err != nil {
 		slog.Error("katabira failed", "error", err.Error())
-		os.Exit(1)
+		return 1
 	}
-}
-
-func runMain(ctx context.Context, args []string) error {
-	return runCLI(ctx, args, os.Stdin, os.Stdout)
+	return 0
 }
 
 // exitCLI ends the process after --version or --help has printed.

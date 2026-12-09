@@ -15,7 +15,7 @@ katabira is at v0.0.0: the project file format (`config-version: v0`) and the ru
 Download a binary for Linux or macOS (amd64 or arm64) from [GitHub Releases](https://github.com/mashiike/katabira/releases), or build it with Go 1.26 or later:
 
 ```sh
-go install github.com/mashiike/katabira@latest
+go install github.com/mashiike/katabira/cmd/katabira@latest
 ```
 
 `katabira --version` prints the installed version.
