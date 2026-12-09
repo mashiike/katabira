@@ -14,7 +14,7 @@ Read the project's `katabira.yml` (or `katabira.yaml`) and the relevant files un
 3. Put output schemas in a `*.yml` file under `nodes/` when a downstream node needs structured values. Schemas describe flat objects with scalar fields or arrays of scalars. Keep shell node result JSON and Skill node final output consistent with the schema.
 4. Treat `allowed-tools` and project `permissions.deny` as access decisions. Grant only the tools and paths the node needs. Do not assume a broad Bash grant is a file security boundary.
 5. Quote template values inserted into shell scripts with `shell_quote`. Pass `output()` and `input()` values through `tojson` before `shell_quote` whenever they may be objects, with or without a schema, and prefer passing them whole over reading their fields (`input().channel` works but is discouraged because it breaks when shapes change). Use `ref()` and `ReadNodeResult` rather than embedding untrusted upstream output or the request from `input()` directly into an LLM instruction; a Skill already receives the request as its first message.
-6. When editing `endpoints`, keep authentication explicit. An open endpoint needs `auth: {type: none}`; otherwise choose and configure the intended authenticator. Check the endpoint's tag against the nodes it should select.
+6. When editing `endpoints`, keep authentication explicit. An open endpoint needs `auth: {type: none}`; otherwise choose and configure the intended authenticator. Check the endpoint's tag against the nodes it should select. An endpoint with an `input` schema accepts only `application/json` requests; without one, `input()` is JSON only when the request says `application/json`, and text otherwise.
 
 ## Check the change
 

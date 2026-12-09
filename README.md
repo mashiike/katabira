@@ -3,7 +3,7 @@
 katabira is a CLI that runs a workflow of LLM agent skills and shell scripts as a DAG.
 
 - Each node is a `SKILL.md` (an LLM agent) or a `*.sh` script under `nodes/`.
-- Nodes depend on each other through `{{ ref('node') }}` in their templates.
+- Nodes depend on each other through `{{ ref('node') }}` in their templates, and read the request with `{{ input() }}`.
 - Tools available to a skill are declared with `allowed-tools`, following the [Agent Skills](https://agentskills.io/specification) specification.
 - Every run keeps its input, node results, and traces under `.katabira/runs/`, and an interrupted run can be resumed.
 - `katabira serve` starts runs from authenticated webhooks, locally or on AWS Lambda.
@@ -57,6 +57,7 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
 
 ```
 my-project/
+├── .gitignore        # ignores .katabira/
 ├── katabira.yml      # project config
 ├── katabira.lock     # plugin versions and checksums, written by katabira deps
 ├── profiles.yml      # provider credentials and defaults
@@ -237,7 +238,7 @@ checksum:
 
 ## How a run works
 
-1. Read the request. With `--tag NAME`, select only nodes carrying that tag; otherwise select every node.
+1. Read the request: standard input for `katabira run` (text, or JSON with `--content-type application/json`), the request body for `serve`. With `--tag NAME`, select only nodes carrying that tag; otherwise select every node.
 2. Render every node template once to collect `ref()` calls, build the DAG, and reject cycles.
 3. Run nodes one at a time in dependency order. A node whose upstream did not succeed is `skipped`.
 4. Save each node's result to `.katabira/runs/<run-id>/nodes/<id>/result.json`.
@@ -261,7 +262,13 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 
 Undefined variables are errors. `if`, `for`, `set`, and `raw` are available; `include`, `extends`, `import`, and `macro` are disabled. Wrap literal `{{ }}` in `{% raw %}`.
 
-Reading fields of `output()` and `input()`, such as `input().channel`, works but is discouraged, because it breaks when the upstream node or the request changes shape; pass the value whole with `tojson` and read it inside the node instead. While dependencies are collected, `output('id')` and `input()` return the zero values of their schemas: `""`, `0`, `false`, and one-item arrays. A value without a schema answers every field then, so a misspelled field of it fails only when the node runs. With a schema, a misspelled field fails before any node runs, and so does any index into a string or an index other than `[0]` into an array, such as `tags[1]` or `tags[-1]`; check the length first (`{% if output('a').tags | length > 1 %}`). It also means that a `ref()` or `output()` call reached only through a branch on an output value, such as `{% if output('a').flag %}{{ output('b') }}{% endif %}`, is not collected as a dependency. With `--tag` and under `serve` such a call fails as undeclared; without a tag it fails unless the node already ran. Call every `ref()` and `output()` outside value branches.
+Pass `output()` and `input()` values whole with `tojson`. Reading their fields, such as `input().channel`, works but is discouraged: it breaks when the upstream node or the request changes shape. Read the value inside the node instead, with `jq` in a shell node or in the instruction of a Skill node.
+
+While dependencies are collected, nothing has run yet, so `output('id')` and `input()` return placeholders:
+
+- With a schema, the zero values of its fields: `""`, `0`, `false`, and one-item arrays. A misspelled field fails before any node runs, and so does any index into a string or an index other than `[0]` into an array, such as `tags[1]` or `tags[-1]`; check the length first (`{% if output('a').tags | length > 1 %}`).
+- Without a schema, a value that answers every field, so a misspelled field fails only when the node runs.
+- A `ref()` or `output()` call reached only through a branch on an output value, such as `{% if output('a').flag %}{{ output('b') }}{% endif %}`, is therefore not collected as a dependency. With `--tag` and under `serve` such a call fails as undeclared; without a tag it fails unless the node already ran. Call every `ref()` and `output()` outside value branches.
 
 ### Shell nodes
 
@@ -276,13 +283,22 @@ mkdir -p -- "$report_dir"
 jq -n --arg dir "$report_dir" '{status:"success", output:{report_dir:$dir}}' > "$KATABIRA_RESULT_FILE"
 ```
 
+A shell node reads the request with `input()`. For a JSON request (`--content-type application/json`, or a webhook sent as `application/json`):
+
+```sh
+#!/bin/sh
+set -eu
+channel=$(printf '%s' {{ input() | tojson | shell_quote }} | jq -er '.channel')
+jq -n --arg channel "$channel" '{status:"success", output:{channel:$channel}}' > "$KATABIRA_RESULT_FILE"
+```
+
 Quote every `ref()`, `output()`, `input()`, and `env()` value with `shell_quote`; the request comes from outside, and upstream output may come from an LLM that read untrusted input. `output()` and `input()` put the value itself into the script, so a missing quote lets that value run as commands. Pass them through `tojson` first, with or without a schema, since the value may be an object: `{{ output('criteria') | tojson | shell_quote }}`, `{{ input() | tojson | shell_quote }}`. Without `tojson`, an object is printed in a Python-like form that is not JSON.
 
 ### Skill nodes
 
 A Skill node runs an LLM agent with the rendered `SKILL.md` body as its instruction. The agent ends with a JSON object `{"status": ..., "output": ..., "remarks": ...}`, where `status` is `success`, `failed`, or `skip_downstream`.
 
-The request is the agent's first message. `output('id')` and `input()` write their values into the instruction itself, where instructions hidden in them are most likely to be followed. Use it for short values you trust; for upstream output that came from untrusted input, use `ref('id')` and let the agent read it with `ReadNodeResult`.
+The request is the agent's first message, so a Skill node does not need `input()` to see it. `output('id')` and `input()` write their values into the instruction itself, where instructions hidden in them are most likely to be followed. Use them only for short values you trust; for upstream output that came from untrusted input, use `ref('id')` and let the agent read it with `ReadNodeResult`.
 
 ### Resuming
 
@@ -326,6 +342,12 @@ endpoints:
 serve:
   max-concurrent-runs: 4   # default 10
   read-timeout: 30s        # time allowed to read a whole request, including its body
+```
+
+```sh
+curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
+  -H 'Content-Type: application/json' --data '{"request": "Compare Gemini and Claude"}' \
+  http://127.0.0.1:8080/compare/gemini-claude
 ```
 
 - `methods` defaults to `[POST]`; GET, POST, PUT, PATCH, and DELETE are supported, and OPTIONS responds automatically.
@@ -434,7 +456,7 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 ```
 .katabira/runs/<run-id>/
 ├── input.txt           # the request
-├── selection.json      # tag and node order
+├── selection.json      # tag, node order, and the request's media type
 ├── state.json          # node statuses
 ├── run.json            # webhook runs only
 └── nodes/<id>/
@@ -447,6 +469,7 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 ## Known limitations
 
 - Nodes run one at a time; independent branches do not run in parallel yet.
+- Nodes and runs have no time limit. A shell node that waits forever, or a Skill node that keeps calling tools (up to ADK's limit of 500 model calls), runs until it is canceled; under `serve` it keeps its slot of `max-concurrent-runs`. The Bash tool's commands stop after 120 seconds.
 - A run whose process is killed (SIGKILL, a Lambda timeout) keeps `run.json` at `accepted`.
 - There is no HTTP API for run status; read `run.json`.
 - MCP servers are not supported yet.

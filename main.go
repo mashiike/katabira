@@ -18,7 +18,7 @@ import (
 type cli struct {
 	Init   initCmd   `cmd:"" help:"Create a project with a sample workflow."`
 	Run    runCmd    `cmd:"" help:"Run the workflow with a request from standard input."`
-	Serve  serveCmd  `cmd:"" help:"Serve webhook endpoints asynchronously."`
+	Serve  serveCmd  `cmd:"" help:"Serve the webhook endpoints in katabira.yml."`
 	Graph  graphCmd  `cmd:"" help:"Draw the workflow dependency graph."`
 	Clean  cleanCmd  `cmd:"" help:"Remove generated run artifacts."`
 	Deps   depsCmd   `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
@@ -105,7 +105,7 @@ func (c *runCmd) Help() string {
 }
 
 func (c *serveCmd) Help() string {
-	return "Serve the webhook endpoints in katabira.yml. Endpoint DAGs are validated at startup; each valid request gets 202 Accepted and runs asynchronously."
+	return "Serve the webhook endpoints in katabira.yml. Endpoint DAGs are validated at startup. A valid request to an async endpoint (the default) gets 202 Accepted and runs in the background; a sync endpoint answers when its run ends."
 }
 
 func (c *graphCmd) Help() string {
