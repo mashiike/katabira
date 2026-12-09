@@ -3,14 +3,14 @@ nodes:
     output:
       - name: request
         type: string
-        description: 依頼の要約
+        description: Summary of the request
       - name: criteria
         type: array
         items: string
-        description: 比較条件
+        description: Comparison criteria
       - name: report_dir
         type: string
-        description: reports/ 配下のレポート保存先
+        description: Directory under reports/ where the report is saved
   - name: gemini
     output: &research
       - name: model
@@ -26,9 +26,9 @@ nodes:
     output:
       - name: comparison
         type: string
-        description: 比較条件ごとの差をまとめた Markdown
+        description: Markdown that compares the models criterion by criterion
   - name: prepare-report
-    description: レポート保存先ディレクトリを作成する
+    description: Create the report directory
     config:
       tags: [gemini-claude, gemini-gpt, claude-gpt]
     output:
@@ -38,4 +38,4 @@ nodes:
     output:
       - name: report_path
         type: string
-        description: Write ツールが返したレポートのパス
+        description: Path of the report returned by the Write tool

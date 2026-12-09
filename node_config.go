@@ -6,18 +6,21 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
-// nodeConfig is a node's provider, model, and Bash environment variable names.
-// It is written in katabira.yml nodes:, schema files' config:, a profile's
-// default, and SKILL.md frontmatter.
+// nodeConfig is a node's provider, model, Bash environment variable names,
+// tags, and timeout, the longest the node may run (zero for no limit). It is
+// written in katabira.yml nodes:, schema files' config:, a profile's default,
+// and SKILL.md frontmatter.
 type nodeConfig struct {
-	Provider string   `yaml:"provider"`
-	Model    string   `yaml:"model"`
-	BashEnvs []string `yaml:"bash-envs"`
-	Tags     []string `yaml:"tags"`
+	Provider string        `yaml:"provider"`
+	Model    string        `yaml:"model"`
+	BashEnvs []string      `yaml:"bash-envs"`
+	Tags     []string      `yaml:"tags"`
+	Timeout  time.Duration `yaml:"timeout"`
 }
 
 // nodeConfigTree is the nodes: section of katabira.yml. Keys starting with +
@@ -29,7 +32,7 @@ type nodeConfigTree struct {
 	matched  bool
 }
 
-var nodeConfigKeys = map[string]string{"+provider": "provider", "+model": "model", "+bash-envs": "bash-envs", "+tags": "tags"}
+var nodeConfigKeys = map[string]string{"+provider": "provider", "+model": "model", "+bash-envs": "bash-envs", "+tags": "tags", "+timeout": "timeout"}
 
 func (t *nodeConfigTree) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.MappingNode {
@@ -60,6 +63,8 @@ func (t *nodeConfigTree) UnmarshalYAML(value *yaml.Node) error {
 			err = item.Decode(&t.config.BashEnvs)
 		case "tags":
 			err = item.Decode(&t.config.Tags)
+		case "timeout":
+			err = item.Decode(&t.config.Timeout)
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", key.Value, err)
@@ -101,8 +106,9 @@ func (t *nodeConfigTree) unmatchedPaths(prefix string) []string {
 	return paths
 }
 
-// mergeNodeConfigs applies configs from weakest to strongest. Provider and model take the
-// strongest value that is set; bash-envs are combined.
+// mergeNodeConfigs applies configs from weakest to strongest. Provider, model,
+// and timeout take the strongest value that is set; bash-envs and tags are
+// combined.
 func mergeNodeConfigs(configs ...nodeConfig) nodeConfig {
 	var merged nodeConfig
 	for _, config := range configs {
@@ -111,6 +117,9 @@ func mergeNodeConfigs(configs ...nodeConfig) nodeConfig {
 		}
 		if config.Model != "" {
 			merged.Model = config.Model
+		}
+		if config.Timeout != 0 {
+			merged.Timeout = config.Timeout
 		}
 		for _, name := range config.BashEnvs {
 			if !slices.Contains(merged.BashEnvs, name) {
@@ -145,6 +154,13 @@ func resolveNodeConfigsFor(nodes map[string]*node, tree *nodeConfigTree, profile
 	}
 	for _, id := range slices.Sorted(maps.Keys(nodes)) {
 		n := nodes[id]
+		var metadataTimeout time.Duration
+		if value := n.Meta.Metadata["timeout"]; value != "" {
+			var err error
+			if metadataTimeout, err = time.ParseDuration(value); err != nil {
+				return fmt.Errorf("node %s: metadata timeout: %w", id, err)
+			}
+		}
 		configs := []nodeConfig{profileDefault}
 		configs = append(configs, tree.configPath(n.ConfigPath)...)
 		configs = append(configs, n.SchemaConfig, nodeConfig{
@@ -152,7 +168,13 @@ func resolveNodeConfigsFor(nodes map[string]*node, tree *nodeConfigTree, profile
 			Model:    n.Meta.Metadata["model"],
 			BashEnvs: strings.Fields(n.Meta.Metadata["bash-envs"]),
 			Tags:     strings.Fields(n.Meta.Metadata["tags"]),
+			Timeout:  metadataTimeout,
 		})
+		for _, config := range configs {
+			if config.Timeout < 0 {
+				return fmt.Errorf("node %s: timeout must be positive, got %s", id, config.Timeout)
+			}
+		}
 		n.Config = mergeNodeConfigs(configs...)
 		if n.Kind != "skill" || !validate(n) {
 			continue

@@ -1,10 +1,10 @@
 ---
 name: criteria
-description: 入力からLLMの比較条件とレポート保存先を決める
+description: Decide the criteria for comparing LLMs and where to save the report
 metadata:
   tags: "gemini-claude gemini-gpt claude-gpt"
 ---
 
-入力された依頼を整理し、request、比較条件、report_dir を決めてください。
-report_dir は reports/ 配下の相対パスにしてください。入力に保存先の指定があれば、それを reports/ 配下に置いた名前を選んでください。
-report_dir は shell でディレクトリ作成に使われ、レポートはその中に書き込まれます。
+Read the request and decide request (a summary of it), criteria (the comparison criteria), and report_dir.
+report_dir must be a relative path under reports/. If the request names a place to save the report, choose a name for it under reports/.
+A shell node creates report_dir, and the report is written inside it.

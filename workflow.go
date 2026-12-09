@@ -40,6 +40,9 @@ type projectConfig struct {
 		Deny []string `yaml:"deny"`
 	} `yaml:"permissions"`
 	Plugins pluginsConfig `yaml:"plugins"`
+	Run     struct {
+		Timeout time.Duration `yaml:"timeout"`
+	} `yaml:"run"`
 
 	denyRules []permissionRule
 }
@@ -73,18 +76,19 @@ type node struct {
 
 // runFormatVersion is the format of the JSON files a run writes under its run
 // directory. --resume reads saved files only when they carry this version.
-const runFormatVersion = "v1"
+const runFormatVersion = "v0"
 
 // runSelection is selection.json: the tag and node order a run was started
-// with, which --resume must match, and the media type of the run's input,
-// which --resume reuses so that input() decodes the request as before. The
-// endpoint input schema is not saved, so a run started by serve with one is
-// resumed without it.
+// with, which --resume must match; the media type of the run's input; and the
+// path of the endpoint that started it under serve, or "" for katabira run.
+// --resume reuses the media type and the endpoint's input schema so that
+// input() decodes the request as before.
 type runSelection struct {
 	RunFormatVersion string   `json:"run-format-version"`
 	Tag              string   `json:"tag"`
 	Nodes            []string `json:"nodes"`
 	InputMediaType   string   `json:"input-media-type"`
+	Endpoint         string   `json:"endpoint"`
 }
 
 // runNodeStatus is state.json: the latest status of every selected node,
@@ -263,7 +267,8 @@ func prepareNodesForSelection(nodes, known map[string]*node, runDir, inputSchema
 			return nil
 		}
 		_, err := renderNodeTemplate(n.Source, nodeTemplateVars{
-			RunID: runIDFromDir(runDir),
+			Placeholders: true,
+			RunID:        runIDFromDir(runDir),
 			Selected: func(id string) (bool, error) {
 				if known[id] == nil {
 					return false, fmt.Errorf("unknown selected node %q", id)
@@ -375,6 +380,9 @@ func parseProjectConfig(data []byte) (projectConfig, error) {
 		return projectConfig{}, fmt.Errorf("permissions.deny: %w", err)
 	}
 	cfg.denyRules = rules
+	if cfg.Run.Timeout < 0 {
+		return projectConfig{}, fmt.Errorf("run.timeout must be positive, got %s", cfg.Run.Timeout)
+	}
 	if err := cfg.Plugins.validate(); err != nil {
 		return projectConfig{}, err
 	}
@@ -411,6 +419,9 @@ func runProjectWithOptions(ctx context.Context, project string, input io.Reader,
 	return runProjectWithTag(ctx, project, input, stdout, resumeID, profilesPath, profileName, "", "")
 }
 
+// preparedProject is a project ready to run the nodes selected by tag. For a
+// run that comes from an endpoint, endpoint is its path and inputSchema the
+// JSON Schema of its input; both are "" for katabira run.
 type preparedProject struct {
 	project     string
 	cfg         projectConfig
@@ -419,6 +430,7 @@ type preparedProject struct {
 	known       map[string]*node
 	order       []string
 	tag         string
+	endpoint    string
 	inputSchema string
 }
 
@@ -444,6 +456,7 @@ func runProjectWithTag(ctx context.Context, project string, input io.Reader, std
 		}
 	}
 	runID := resumeID
+	endpoint, inputSchema := "", ""
 	if runID == "" {
 		var err error
 		runID, err = newRunID()
@@ -452,13 +465,58 @@ func runProjectWithTag(ctx context.Context, project string, input io.Reader, std
 		}
 	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
 		return fmt.Errorf("invalid run ID %q", runID)
+	} else {
+		var err error
+		if endpoint, inputSchema, err = resumedEndpoint(project, runID); err != nil {
+			return err
+		}
 	}
-	plan, err := prepareProject(ctx, project, profilesPath, profileName, tag, "", runID, false)
+	plan, err := prepareProject(ctx, project, profilesPath, profileName, tag, inputSchema, runID, false)
 	if err != nil {
 		return err
 	}
+	plan.endpoint = endpoint
 	defer plan.profile.closeProviders()
 	return runPreparedProject(ctx, plan, input, mediaType, stdout, resumeID, runID)
+}
+
+// resumedEndpoint returns the endpoint path that started run runID under
+// serve and the JSON Schema of that endpoint's input, so that --resume
+// decodes input() as the run did. Both are "" for a run of katabira run, and
+// when selection.json is missing, which executePreparedProject reports.
+func resumedEndpoint(project, runID string) (string, string, error) {
+	data, err := os.ReadFile(filepath.Join(runDirectory(project, runID), "selection.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	var selection runSelection
+	if err := json.Unmarshal(data, &selection); err != nil {
+		return "", "", fmt.Errorf("saved selection: %w", err)
+	}
+	if selection.Endpoint == "" || selection.RunFormatVersion != runFormatVersion {
+		return "", "", nil
+	}
+	cfg, err := loadProjectConfig(project)
+	if err != nil {
+		return "", "", err
+	}
+	for _, ep := range cfg.Endpoints {
+		if ep.Path != selection.Endpoint {
+			continue
+		}
+		if ep.Input == nil {
+			return ep.Path, "", nil
+		}
+		schema, err := fieldJSONSchema(*ep.Input, "input")
+		if err != nil {
+			return "", "", fmt.Errorf("endpoint %s input: %w", ep.Path, err)
+		}
+		return ep.Path, schema, nil
+	}
+	return "", "", fmt.Errorf("run %s came from endpoint %s, which katabira.yml no longer has", runID, selection.Endpoint)
 }
 
 // prepareProject loads the project and builds the providers of the selected
@@ -557,7 +615,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
 			return nil, err
 		}
-		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order, InputMediaType: mediaType}); err != nil {
+		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order, InputMediaType: mediaType, Endpoint: plan.endpoint}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -575,7 +633,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		if err := checkRunFormatVersion("selection.json", selection.RunFormatVersion); err != nil {
 			return nil, err
 		}
-		if selection.Tag != plan.tag || !slices.Equal(selection.Nodes, order) {
+		if selection.Tag != plan.tag || selection.Endpoint != plan.endpoint || !slices.Equal(selection.Nodes, order) {
 			return nil, fmt.Errorf("resume selection differs from saved run")
 		}
 		body, err = os.ReadFile(filepath.Join(runDir, "input.txt"))
@@ -583,6 +641,11 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			return nil, err
 		}
 		mediaType = selection.InputMediaType
+		if plan.inputSchema != "" {
+			if err := validateOutput(plan.inputSchema, body); err != nil {
+				return nil, fmt.Errorf("the saved request no longer matches the input of endpoint %s: %w", plan.endpoint, err)
+			}
+		}
 	}
 	request := newRunRequest(plan.inputSchema, mediaType, body)
 	results := map[string]nodeResult{}
@@ -614,9 +677,18 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		}
 	}
 	slog.Info("run started", "run_id", runID, "run_dir", runDir, "resume", resumeID != "", "nodes", order)
+	if cfg.Run.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, cfg.Run.Timeout, fmt.Errorf("%w after %s", errRunTimedOut, cfg.Run.Timeout))
+		defer cancel()
+	}
 	for _, id := range order {
 		if err := ctx.Err(); err != nil {
 			fmt.Fprintf(stdout, "run: %s\n", runDir)
+			if cause := context.Cause(ctx); errors.Is(cause, errRunTimedOut) {
+				slog.Error("run timed out", "run_id", runID, "error", cause)
+				return nil, cause
+			}
 			slog.Warn("run canceled", "run_id", runID, "error", err)
 			return nil, fmt.Errorf("%w: %w", errRunCanceled, err)
 		}
@@ -644,8 +716,13 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			}
 		}
 		started := time.Now()
+		nodeCtx, cancelNode := ctx, context.CancelFunc(func() {})
 		if !blocked {
 			slog.Info("node started", "run_id", runID, "node", id, "kind", n.Kind)
+			if n.Config.Timeout > 0 {
+				nodeCtx, cancelNode = context.WithTimeoutCause(ctx, n.Config.Timeout, fmt.Errorf("%w after %s", errNodeTimedOut, n.Config.Timeout))
+				defer cancelNode()
+			}
 		}
 		var changedProtected []string
 		if !blocked && n.Kind == "skill" {
@@ -654,7 +731,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			if err != nil {
 				return nil, err
 			}
-			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
+			result = executeNode(nodeCtx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
 			after, err := protectedDigest(project, runDir, written, selectedProfilePath)
 			if err != nil {
 				return nil, err
@@ -663,15 +740,12 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 				result = nodeResult{Status: "failed", Remarks: "node changed protected files: " + strings.Join(changedProtected, ", ")}
 			}
 		} else if !blocked {
-			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
+			result = executeNode(nodeCtx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
 		}
-		if ctx.Err() != nil && result.Status == "failed" && !blocked {
-			remarks := "run canceled: " + ctx.Err().Error()
-			if result.Remarks != "" {
-				remarks += "; " + result.Remarks
-			}
-			result = nodeResult{Status: "canceled", Raw: result.Raw, Remarks: remarks}
+		if result.Status == "failed" && !blocked {
+			result = stoppedNodeResult(ctx, nodeCtx, result)
 		}
+		cancelNode()
 		result.RunFormatVersion = runFormatVersion
 		results[id] = result
 		state.NodeStatus[id] = result.Status
@@ -689,6 +763,10 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		}
 	}
 	fmt.Fprintf(stdout, "run: %s\n", runDir)
+	if cause := context.Cause(ctx); errors.Is(cause, errRunTimedOut) {
+		slog.Error("run timed out", "run_id", runID, "error", cause)
+		return nil, cause
+	}
 	for _, id := range order {
 		if results[id].Status == "canceled" {
 			slog.Warn("run canceled", "run_id", runID, "node", id)
@@ -712,6 +790,39 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 // errRunCanceled marks a run that stopped because its context was canceled,
 // such as by SIGINT or SIGTERM, rather than because a node failed.
 var errRunCanceled = errors.New("run canceled")
+
+// errRunTimedOut marks a run that stopped because it ran longer than
+// run.timeout. Such a run fails; it is not canceled.
+var errRunTimedOut = errors.New("run timed out")
+
+// errNodeTimedOut marks a node that was stopped because it ran longer than its
+// timeout config.
+var errNodeTimedOut = errors.New("node timed out")
+
+// stoppedNodeResult explains a failed node whose context ended: a node that
+// was stopped by a signal becomes canceled, and one that was stopped by
+// run.timeout or its own timeout stays failed with the reason in its remarks.
+// runCtx is the run's context and nodeCtx the node's, derived from it.
+func stoppedNodeResult(runCtx, nodeCtx context.Context, result nodeResult) nodeResult {
+	cause := context.Cause(runCtx)
+	if cause == nil {
+		cause = context.Cause(nodeCtx)
+	}
+	if cause == nil {
+		return result
+	}
+	remarks := cause.Error()
+	if !errors.Is(cause, errRunTimedOut) && !errors.Is(cause, errNodeTimedOut) {
+		remarks = "run canceled: " + runCtx.Err().Error()
+	}
+	if result.Remarks != "" {
+		remarks += "; " + result.Remarks
+	}
+	if errors.Is(cause, errRunTimedOut) || errors.Is(cause, errNodeTimedOut) {
+		return nodeResult{Status: "failed", Raw: result.Raw, Remarks: remarks}
+	}
+	return nodeResult{Status: "canceled", Raw: result.Raw, Remarks: remarks}
+}
 
 func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Duration, skipped bool) {
 	attrs := []any{"run_id", runID, "node", id, "kind", kind, "status", result.Status}

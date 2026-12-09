@@ -293,3 +293,44 @@ func TestGraphDrawsNodesThatReadFields(t *testing.T) {
 		t.Fatalf("graph = %s", out.String())
 	}
 }
+
+func TestResumeRestoresEndpointInputSchema(t *testing.T) {
+	dir := t.TempDir()
+	dump, marker := filepath.Join(dir, "dump"), filepath.Join(dir, "failed-once")
+	t.Setenv("KATABIRA_TEST_DUMP", dump)
+	t.Setenv("KATABIRA_TEST_MARKER", marker)
+	project := writeProject(t, map[string]string{
+		"katabira.yml":     "config-version: v0\nname: test\nendpoints:\n  - path: /typed\n    auth: {type: none}\n    tag: typed\n    invocation: sync\n    input:\n      - {name: channel, type: string}\n      - {name: count, type: integer, required: false}\n",
+		"nodes/schema.yml": "nodes:\n  - name: a\n    config: {tags: [typed]}\n",
+		"nodes/a.sh":       "if [ ! -e \"$KATABIRA_TEST_MARKER\" ]; then touch \"$KATABIRA_TEST_MARKER\"; exit 1; fi\n" + inputDumpScript,
+	})
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var work sync.WaitGroup
+	handler := newWebhookHandler(context.Background(), server, nil, &work)
+	r := httptest.NewRequest(http.MethodPost, "/typed", strings.NewReader(`{"channel":"x"}`))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	work.Wait()
+	server.close()
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("first request = %d; a.sh fails once", w.Code)
+	}
+	runID := onlyRunID(t, project)
+	if err := runProjectWithTag(t.Context(), project, nil, io.Discard, runID, "", "", "typed", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := readDump(t, dump); got != `{"channel":"x","count":null}` {
+		t.Fatalf("input() after resume = %s; the resumed run must decode with the endpoint's input schema", got)
+	}
+	if err := os.WriteFile(filepath.Join(project, "katabira.yml"), []byte("config-version: v0\nname: test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = runProjectWithTag(t.Context(), project, nil, io.Discard, runID, "", "", "typed", "")
+	if err == nil || !strings.Contains(err.Error(), "no longer has") {
+		t.Fatalf("resume error = %v; want the missing endpoint reported", err)
+	}
+}

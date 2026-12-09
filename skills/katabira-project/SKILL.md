@@ -10,7 +10,7 @@ Read the project's `katabira.yml` (or `katabira.yaml`) and the relevant files un
 ## Change a workflow
 
 1. Identify the requested nodes and their dependencies. `ref('id')` and `output('id')` declare dependencies; call them outside branches that depend on an upstream output value so katabira can discover the whole DAG.
-2. Keep a node's `SKILL.md` frontmatter compliant with Agent Skills: `name` must match its directory and `description` is required. Put katabira settings such as `provider`, `model`, `tags`, and `bash-envs` under `metadata`. A Skill node needs a provider and model after project and profile defaults are applied.
+2. Keep a node's `SKILL.md` frontmatter compliant with Agent Skills: `name` must match its directory and `description` is required. Put katabira settings such as `provider`, `model`, `tags`, `bash-envs`, and `timeout` under `metadata`. A Skill node needs a provider and model after project and profile defaults are applied.
 3. Put output schemas in a `*.yml` file under `nodes/` when a downstream node needs structured values. Schemas describe flat objects with scalar fields or arrays of scalars. Keep shell node result JSON and Skill node final output consistent with the schema.
 4. Treat `allowed-tools` and project `permissions.deny` as access decisions. Grant only the tools and paths the node needs. Do not assume a broad Bash grant is a file security boundary.
 5. Quote template values inserted into shell scripts with `shell_quote`. Pass `output()` and `input()` values through `tojson` before `shell_quote` whenever they may be objects, with or without a schema, and prefer passing them whole over reading their fields (`input().channel` works but is discouraged because it breaks when shapes change). Use `ref()` and `ReadNodeResult` rather than embedding untrusted upstream output or the request from `input()` directly into an LLM instruction; a Skill already receives the request as its first message.
@@ -18,7 +18,7 @@ Read the project's `katabira.yml` (or `katabira.yaml`) and the relevant files un
 
 ## Check the change
 
-- Run `katabira graph --project <project>` to check the dependency graph.
+- Run `katabira graph --project <project>` to check the dependency graph, and `katabira validate --project <project>` to check templates, schemas, node config, providers, and endpoints the way `run` and `serve` do before they start.
 - For a run that needs no LLM credentials, use shell-only nodes. Otherwise, run the relevant workflow with `katabira run --project <project>` and the needed provider credentials, or state that it was not run.
 - Inspect the run's node results under `.katabira/runs/<run-id>/` when diagnosing a failure. Do not edit run artifacts.
 

@@ -193,6 +193,7 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 		if err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
+		plan.endpoint = ep.Path
 		endpoints = append(endpoints, preparedEndpoint{plan: plan})
 		if err := validateExecutableRefs(plan); err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
@@ -221,8 +222,9 @@ func validateExecutableRefs(plan *preparedProject) error {
 	for _, id := range plan.order {
 		n := plan.nodes[id]
 		_, err := renderNodeTemplate(n.Source, nodeTemplateVars{
-			Execute: true,
-			RunID:   "startup",
+			Execute:      true,
+			Placeholders: true,
+			RunID:        "startup",
 			Selected: func(candidate string) (bool, error) {
 				if plan.known[candidate] == nil {
 					return false, fmt.Errorf("unknown selected node %q", candidate)
@@ -286,7 +288,8 @@ func validateEndpointInvocationAndResponse(ep endpointConfig, plan *preparedProj
 		return nil
 	}
 	_, err = renderEndpointResponseTemplate(ep.Response.Body, endpointResponseTemplateVars{
-		RunID: "startup",
+		Placeholders: true,
+		RunID:        "startup",
 		Output: func(id string) (any, error) {
 			if err := requireSelectedNode("output", id); err != nil {
 				return nil, err

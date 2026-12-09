@@ -117,14 +117,14 @@ const sampleSchema = `nodes:
     output:
       - name: request
         type: string
-        description: 依頼の要約
+        description: Summary of the request
       - name: criteria
         type: array
         items: string
-        description: 比較条件
+        description: Comparison criteria
       - name: report_dir
         type: string
-        description: reports/ 配下のレポート保存先
+        description: Directory under reports/ where the report is saved
   - name: gemini
     output: &research
       - name: model
@@ -140,9 +140,9 @@ const sampleSchema = `nodes:
     output:
       - name: comparison
         type: string
-        description: 比較条件ごとの差をまとめた Markdown
+        description: Markdown that compares the models criterion by criterion
   - name: prepare-report
-    description: レポート保存先ディレクトリを作成する
+    description: Create the report directory
     config:
       tags: [gemini-claude, gemini-gpt, claude-gpt]
     output:
@@ -152,15 +152,15 @@ const sampleSchema = `nodes:
     output:
       - name: report_path
         type: string
-        description: Write ツールが返したレポートのパス
+        description: Path of the report returned by the Write tool
 `
 
 func sampleFiles() map[string]string {
 	files := map[string]string{}
 	root := "nodes/sample/"
-	files[root+"criteria/SKILL.md"] = skillWithTags(skill("criteria", "入力からLLMの比較条件とレポート保存先を決める", `入力された依頼を整理し、request、比較条件、report_dir を決めてください。
-report_dir は reports/ 配下の相対パスにしてください。入力に保存先の指定があれば、それを reports/ 配下に置いた名前を選んでください。
-report_dir は shell でディレクトリ作成に使われ、レポートはその中に書き込まれます。`), "gemini-claude", "gemini-gpt", "claude-gpt")
+	files[root+"criteria/SKILL.md"] = skillWithTags(skill("criteria", "Decide the criteria for comparing LLMs and where to save the report", `Read the request and decide request (a summary of it), criteria (the comparison criteria), and report_dir.
+report_dir must be a relative path under reports/. If the request names a place to save the report, choose a name for it under reports/.
+A shell node creates report_dir, and the report is written inside it.`), "gemini-claude", "gemini-gpt", "claude-gpt")
 	for _, item := range []struct {
 		id, subject string
 		tags        []string
@@ -169,12 +169,12 @@ report_dir は shell でディレクトリ作成に使われ、レポートは�
 		{"claude", "Anthropic Claude", []string{"gemini-claude", "claude-gpt"}},
 		{"gpt", "OpenAI GPT", []string{"gemini-gpt", "claude-gpt"}},
 	} {
-		files[root+item.id+"/SKILL.md"] = skillWithTags(skillWithAllowedTools(item.id, item.subject+"を比較条件に沿って調べる", "WebSearch WebFetch",
-			"比較条件のノード実行 ID: {{ ref('criteria') }}\n\n"+
-				"ReadNodeResult で request と criteria を取得してください。"+item.subject+" について WebSearch でインターネットを調べ、必要なページを WebFetch で確認してから、比較条件ごとの特徴を整理してください。\n"+
-				"WebSearch または WebFetch がエラーになった場合は事前学習済み知識でまとめ、その旨と情報の限界を findings に含めてください。確認できていない最新情報は断定しないでください。"), item.tags...)
+		files[root+item.id+"/SKILL.md"] = skillWithTags(skillWithAllowedTools(item.id, "Research "+item.subject+" against the comparison criteria", "WebSearch WebFetch",
+			"Node execution ID of the comparison criteria: {{ ref('criteria') }}\n\n"+
+				"Read request and criteria with ReadNodeResult. Research "+item.subject+" on the web with WebSearch, check the pages you need with WebFetch, and summarize how it fares on each criterion.\n"+
+				"If WebSearch or WebFetch fails, answer from what you already know and say so in findings, along with the limits of that knowledge. Do not state recent facts you could not confirm as certain."), item.tags...)
 	}
-	files[root+"synthesis/SKILL.md"] = skillWithTags(skill("synthesis", "選択されたモデルの調査結果を統合する", `今回選択された調査結果を ReadNodeResult で取得してください。
+	files[root+"synthesis/SKILL.md"] = skillWithTags(skill("synthesis", "Combine the research on the selected models", `Read the research results selected for this run with ReadNodeResult.
 
 {% if selected('gemini') %}
 - Gemini: {{ ref('gemini') }}
@@ -186,7 +186,7 @@ report_dir は shell でディレクトリ作成に使われ、レポートは�
 - GPT: {{ ref('gpt') }}
 {% endif %}
 
-比較条件ごとの差を Markdown の comparison にまとめてください。`), "gemini-claude", "gemini-gpt", "claude-gpt")
+Write the differences for each criterion as Markdown in comparison.`), "gemini-claude", "gemini-gpt", "claude-gpt")
 	files[root+"schema.yml"] = sampleSchema
 	files[root+"prepare-report.sh"] = `#!/bin/sh
 set -eu
@@ -203,12 +203,12 @@ esac
 mkdir -p -- "$report_dir"
 jq -n --arg dir "$report_dir" '{status:"success", output:{report_dir:$dir}}' > "$KATABIRA_RESULT_FILE"
 `
-	files[root+"write-report/SKILL.md"] = skillWithTags(skillWithAllowedTools("write-report", "統合結果をレポートとして保存する", "Edit(reports/**)", `次の二つのノード結果を ReadNodeResult で取得してください。
+	files[root+"write-report/SKILL.md"] = skillWithTags(skillWithAllowedTools("write-report", "Save the combined comparison as a report", "Edit(reports/**)", `Read these two node results with ReadNodeResult.
 
-- 比較結果: {{ ref('synthesis') }}
-- 保存先の準備結果: {{ ref('prepare-report') }}
+- Comparison: {{ ref('synthesis') }}
+- Prepared report directory: {{ ref('prepare-report') }}
 
-比較結果を読みやすい Markdown レポートにして、保存先の準備結果にある report_dir の中の report.md に Write ツールで保存してください。
-Write ツールが返したパスを output.report_path に入れてください。`), "gemini-claude", "gemini-gpt", "claude-gpt")
+Turn the comparison into a readable Markdown report and save it with the Write tool as report.md in the report_dir of the prepared report directory.
+Put the path that the Write tool returned in output.report_path.`), "gemini-claude", "gemini-gpt", "claude-gpt")
 	return files
 }

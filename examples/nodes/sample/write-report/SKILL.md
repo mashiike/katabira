@@ -1,15 +1,15 @@
 ---
 name: write-report
-description: 統合結果をレポートとして保存する
+description: Save the combined comparison as a report
 allowed-tools: Edit(reports/**)
 metadata:
   tags: "gemini-claude gemini-gpt claude-gpt"
 ---
 
-次の二つのノード結果を ReadNodeResult で取得してください。
+Read these two node results with ReadNodeResult.
 
-- 比較結果: {{ ref('synthesis') }}
-- 保存先の準備結果: {{ ref('prepare-report') }}
+- Comparison: {{ ref('synthesis') }}
+- Prepared report directory: {{ ref('prepare-report') }}
 
-比較結果を読みやすい Markdown レポートにして、保存先の準備結果にある report_dir の中の report.md に Write ツールで保存してください。
-Write ツールが返したパスを output.report_path に入れてください。
+Turn the comparison into a readable Markdown report and save it with the Write tool as report.md in the report_dir of the prepared report directory.
+Put the path that the Write tool returned in output.report_path.

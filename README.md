@@ -8,7 +8,7 @@ katabira is a CLI that runs a workflow of LLM agent skills and shell scripts as 
 - Every run keeps its input, node results, and traces under `.katabira/runs/`, and an interrupted run can be resumed.
 - `katabira serve` starts runs from authenticated webhooks, locally or on AWS Lambda.
 
-katabira is at v0.0.0: the project file format (`config-version: v0`) and the run file format (`run-format-version: v1`) may still change.
+katabira is at v0.0.0: the project file format (`config-version: v0`) and the run file format (`run-format-version: v0`) may still change.
 
 ## Install
 
@@ -24,6 +24,7 @@ go install github.com/mashiike/katabira@latest
 katabira init my-project
 katabira skills install --project my-project
 katabira graph --project my-project
+katabira validate --project my-project
 echo 'Compare these LLMs' | katabira run --project my-project
 echo 'Compare Gemini and Claude' | katabira run --project my-project --tag gemini-claude
 ```
@@ -50,6 +51,7 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
 | `katabira run` | Read a request from standard input and run the workflow once. In a terminal, type one line; pipe a file for multi-line requests. Flags: `--project`, `--tag`, `--content-type` (for example `application/json`; default text), `--resume <run-id>`, `--profiles`, `--profile`. |
 | `katabira serve` | Serve the webhook endpoints in `katabira.yml`. Flags: `--project`, `--listen` (default `127.0.0.1:8080`), `--profiles`, `--profile`. |
 | `katabira graph [node]` | Draw the dependency graph, optionally around one node (`--depth`, default 2). |
+| `katabira validate` | Check the project as `run` and `serve` do before they start, without running any node: templates, dependencies, schemas, node config, providers, plugins, and endpoints. It needs the same credentials and environment variables as `run` and `serve`. Flags: `--project`, `--profiles`, `--profile`. |
 | `katabira clean` | Remove run artifacts. `--dry-run` shows what would be removed. |
 | `katabira deps` | Download the plugins declared in `katabira.yml` and update `katabira.lock`. Flags: `--project`, `--platform <os>/<arch>` (repeatable), `--update <plugin>` (repeatable). |
 
@@ -90,20 +92,23 @@ endpoints: []          # webhook endpoints, see "Webhooks"
 permissions:
   deny:                # project-wide tool deny rules
     - Read(.env)
+
+run:
+  timeout: 30m         # the longest one run may take; no limit when omitted
 ```
 
-Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`) set config; other keys name the next directory or node. Deeper levels win.
+Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`, `+timeout`) set config; other keys name the next directory or node. Deeper levels win.
 
 ### Node config
 
-A node's provider, model, tags, and the environment variables its Bash tool may see (`bash-envs`) come from four places, strongest first:
+A node's provider, model, tags, timeout, and the environment variables its Bash tool may see (`bash-envs`) come from four places, strongest first:
 
 1. `SKILL.md` frontmatter (`metadata`)
 2. the schema file's `config:`
 3. `katabira.yml` `nodes:`
 4. the profile's `default`
 
-`provider` and `model` take the strongest value set; `bash-envs` and `tags` are combined from all of them. A `SKILL.md` frontmatter follows the Agent Skills specification: only its top-level fields are accepted, and katabira's settings go under `metadata`, whose values are space-separated strings:
+`provider`, `model`, and `timeout` take the strongest value set; `bash-envs` and `tags` are combined from all of them. `timeout` is a duration such as `90s` or `10m`; without it a node has no time limit. A `SKILL.md` frontmatter follows the Agent Skills specification: only its top-level fields are accepted, and katabira's settings go under `metadata`, whose values are space-separated strings:
 
 ```yaml
 ---
@@ -115,6 +120,7 @@ metadata:
   model: global.anthropic.claude-sonnet-5-5
   tags: "gemini-claude gemini-gpt"
   bash-envs: "GH_TOKEN"
+  timeout: "10m"
 ---
 ```
 
@@ -259,6 +265,7 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 | `execute` | `false` while dependencies are collected, `true` when the node runs. |
 | `run_id` | The run ID. |
 | `shell_quote` | A filter that quotes a value for `/bin/sh`. |
+| `fromjson` | A filter that decodes a JSON text into its value, the reverse of `tojson`, such as an upstream output that is a string holding JSON. |
 
 Undefined variables are errors. `if`, `for`, `set`, and `raw` are available; `include`, `extends`, `import`, and `macro` are disabled. Wrap literal `{{ }}` in `{% raw %}`.
 
@@ -300,9 +307,13 @@ A Skill node runs an LLM agent with the rendered `SKILL.md` body as its instruct
 
 The request is the agent's first message, so a Skill node does not need `input()` to see it. `output('id')` and `input()` write their values into the instruction itself, where instructions hidden in them are most likely to be followed. Use them only for short values you trust; for upstream output that came from untrusted input, use `ref('id')` and let the agent read it with `ReadNodeResult`.
 
+### Time limits
+
+A node that runs longer than its `timeout` is stopped and recorded as `failed`, so its downstream nodes are `skipped`. A run that runs longer than `run.timeout` stops: the running node is recorded as `failed`, no further node starts, and the run fails. Under `serve` a run that timed out is `failed` in `run.json`, so it frees its slot of `max-concurrent-runs`. Neither is set by default.
+
 ### Resuming
 
-`katabira run --resume <run-id>` continues a run: successful node results are reused, and every other node runs again. The run keeps the request and its content type; `--content-type` cannot be given with `--resume`. A run written in another run format is refused.
+`katabira run --resume <run-id>` continues a run: successful node results are reused, and every other node runs again. The run keeps the request and its content type; `--content-type` cannot be given with `--resume`. A run that `serve` started keeps its endpoint too: `--resume` decodes `input()` with that endpoint's `input` schema and fails if `katabira.yml` no longer has the endpoint. Pass the endpoint's tag with `--tag`. A run written in another run format is refused.
 
 ### Interrupting
 
@@ -456,7 +467,7 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 ```
 .katabira/runs/<run-id>/
 ├── input.txt           # the request
-├── selection.json      # tag, node order, and the request's media type
+├── selection.json      # tag, node order, the request's media type, and the endpoint
 ├── state.json          # node statuses
 ├── run.json            # webhook runs only
 └── nodes/<id>/
@@ -469,11 +480,9 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 ## Known limitations
 
 - Nodes run one at a time; independent branches do not run in parallel yet.
-- Nodes and runs have no time limit. A shell node that waits forever, or a Skill node that keeps calling tools (up to ADK's limit of 500 model calls), runs until it is canceled; under `serve` it keeps its slot of `max-concurrent-runs`. The Bash tool's commands stop after 120 seconds.
 - A run whose process is killed (SIGKILL, a Lambda timeout) keeps `run.json` at `accepted`.
 - There is no HTTP API for run status; read `run.json`.
 - MCP servers are not supported yet.
-- `katabira run --resume` does not know the endpoint of a run that `serve` started: `input()` then decodes the request without the endpoint's `input` schema, so optional fields that the request left out are missing instead of `none`.
 - `katabira deps` installs plugins only from GitHub Releases on github.com, by exact version, for Linux, macOS, and FreeBSD.
 - A plugin built with `pkg/katabiraplugin` exits when katabira is killed with SIGKILL. A plugin written another way keeps running after that unless it watches for its parent itself.
 

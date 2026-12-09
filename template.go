@@ -21,15 +21,18 @@ var templateGlobalFunctions = []string{"range", "dict", "namespace", "cycler", "
 
 // nodeTemplateVars are the values a SKILL.md or .sh node template sees.
 // Execute is false while dependencies are collected and true when the node runs.
+// Placeholders is true when Output and Input return placeholders instead of
+// real values, as while preparing and at serve startup.
 // Ref returns where an upstream result is stored; Output returns its output
 // value; Input returns the run's input value.
 type nodeTemplateVars struct {
-	Execute  bool
-	RunID    string
-	Ref      func(id string) (string, error)
-	Output   func(id string) (any, error)
-	Input    func() (any, error)
-	Selected func(id string) (bool, error)
+	Execute      bool
+	Placeholders bool
+	RunID        string
+	Ref          func(id string) (string, error)
+	Output       func(id string) (any, error)
+	Input        func() (any, error)
+	Selected     func(id string) (bool, error)
 }
 
 // renderNodeTemplate renders a node body with env, ref, output, input,
@@ -62,16 +65,17 @@ func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 		"selected": calls.recordSelected(selected),
 		"execute":  vars.Execute,
 		"run_id":   vars.RunID,
-	}))
+	}, vars.Placeholders))
 }
 
 // endpointResponseTemplateVars are the values an endpoint's response.body
 // sees. env and ref are left out so that a response cannot expose secrets or
 // where a run is stored.
 type endpointResponseTemplateVars struct {
-	RunID  string
-	Output func(id string) (any, error)
-	Status func(id string) (string, error)
+	Placeholders bool
+	RunID        string
+	Output       func(id string) (any, error)
+	Status       func(id string) (string, error)
 }
 
 // renderEndpointResponseTemplate renders an endpoint's response.body with
@@ -82,13 +86,13 @@ func renderEndpointResponseTemplate(source string, vars endpointResponseTemplate
 		"output": calls.recordOutput(vars.Output),
 		"status": calls.record(vars.Status),
 		"run_id": vars.RunID,
-	}))
+	}, vars.Placeholders))
 }
 
 // renderProfileValue renders a string field in a profile. Only env is available.
 func renderProfileValue(value string) (string, error) {
 	var calls callErrors
-	return calls.check(renderTemplate(value, map[string]any{"env": calls.recordEnv()}))
+	return calls.check(renderTemplate(value, map[string]any{"env": calls.recordEnv()}, false))
 }
 
 type callErrors []error
@@ -177,9 +181,43 @@ func shellQuoteFilter(_ *exec.Evaluator, in *exec.Value, params *exec.VarArgs) *
 	return exec.AsValue("'" + strings.ReplaceAll(in.String(), "'", `'\''`) + "'")
 }
 
-// renderTemplate renders source with data. A panic inside Gonja, such as an
-// integer modulo by zero, is returned as an error instead of ending the process.
-func renderTemplate(source string, data map[string]any) (rendered string, err error) {
+// fromJSONFilter is the fromjson filter: it decodes a JSON text into its value,
+// the reverse of tojson, with numbers as decodeJSONValue gives them.
+func fromJSONFilter(_ *exec.Evaluator, in *exec.Value, params *exec.VarArgs) *exec.Value {
+	if in.IsError() {
+		return in
+	}
+	if len(params.Args) > 0 || len(params.KwArgs) > 0 {
+		return exec.AsValue(fmt.Errorf("fromjson takes no arguments"))
+	}
+	if !in.IsString() {
+		return exec.AsValue(fmt.Errorf("fromjson needs a string, got %s", in.String()))
+	}
+	value, err := decodeJSONValue([]byte(in.String()))
+	if err != nil {
+		return exec.AsValue(fmt.Errorf("fromjson: %w", err))
+	}
+	return exec.AsValue(value)
+}
+
+// placeholderFromJSONFilter is fromjson while templates are rendered with
+// placeholders: the text it would decode is not known yet, so it gives a value
+// that answers every field.
+func placeholderFromJSONFilter(_ *exec.Evaluator, in *exec.Value, params *exec.VarArgs) *exec.Value {
+	if in.IsError() {
+		return in
+	}
+	if len(params.Args) > 0 || len(params.KwArgs) > 0 {
+		return exec.AsValue(fmt.Errorf("fromjson takes no arguments"))
+	}
+	return exec.AsValue(unknownShapePlaceholder{})
+}
+
+// renderTemplate renders source with data. placeholders is true when data
+// holds placeholders rather than real values, so that fromjson does not try to
+// decode them. A panic inside Gonja, such as an integer modulo by zero, is
+// returned as an error instead of ending the process.
+func renderTemplate(source string, data map[string]any, placeholders bool) (rendered string, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			rendered, err = "", fmt.Errorf("template panicked: %v", recovered)
@@ -210,6 +248,13 @@ func renderTemplate(source string, data map[string]any) (rendered string, err er
 	}
 	filters := exec.NewFilterSet(map[string]exec.FilterFunction{}).Update(builtins.Filters)
 	if err := filters.Register("shell_quote", shellQuoteFilter); err != nil {
+		return "", err
+	}
+	fromJSON := fromJSONFilter
+	if placeholders {
+		fromJSON = placeholderFromJSONFilter
+	}
+	if err := filters.Register("fromjson", fromJSON); err != nil {
 		return "", err
 	}
 	environment := &exec.Environment{

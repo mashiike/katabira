@@ -1,11 +1,11 @@
 ---
 name: synthesis
-description: 選択されたモデルの調査結果を統合する
+description: Combine the research on the selected models
 metadata:
   tags: "gemini-claude gemini-gpt claude-gpt"
 ---
 
-今回選択された調査結果を ReadNodeResult で取得してください。
+Read the research results selected for this run with ReadNodeResult.
 
 {% if selected('gemini') %}
 - Gemini: {{ ref('gemini') }}
@@ -17,4 +17,4 @@ metadata:
 - GPT: {{ ref('gpt') }}
 {% endif %}
 
-比較条件ごとの差を Markdown の comparison にまとめてください。
+Write the differences for each criterion as Markdown in comparison.

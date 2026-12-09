@@ -16,13 +16,14 @@ import (
 )
 
 type cli struct {
-	Init   initCmd   `cmd:"" help:"Create a project with a sample workflow."`
-	Run    runCmd    `cmd:"" help:"Run the workflow with a request from standard input."`
-	Serve  serveCmd  `cmd:"" help:"Serve the webhook endpoints in katabira.yml."`
-	Graph  graphCmd  `cmd:"" help:"Draw the workflow dependency graph."`
-	Clean  cleanCmd  `cmd:"" help:"Remove generated run artifacts."`
-	Deps   depsCmd   `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
-	Skills skillsCmd `cmd:"" help:"Install skills for editing a katabira project with a coding agent."`
+	Init     initCmd     `cmd:"" help:"Create a project with a sample workflow."`
+	Run      runCmd      `cmd:"" help:"Run the workflow with a request from standard input."`
+	Serve    serveCmd    `cmd:"" help:"Serve the webhook endpoints in katabira.yml."`
+	Graph    graphCmd    `cmd:"" help:"Draw the workflow dependency graph."`
+	Validate validateCmd `cmd:"" help:"Check the project as run and serve do before they start, without running nodes."`
+	Clean    cleanCmd    `cmd:"" help:"Remove generated run artifacts."`
+	Deps     depsCmd     `cmd:"" help:"Download the plugins declared in katabira.yml and update katabira.lock."`
+	Skills   skillsCmd   `cmd:"" help:"Install skills for editing a katabira project with a coding agent."`
 }
 
 const cliDescription = `Run a project workflow of agent skills and shell nodes.
@@ -32,6 +33,7 @@ Examples:
   katabira skills install --project my-project
   katabira graph --project my-project
   katabira graph synthesis --project my-project --depth 2
+  katabira validate --project my-project
   katabira clean --project my-project --dry-run
   echo 'Compare these LLMs' | katabira run --project my-project
   echo 'Compare Gemini and Claude' | katabira run --project my-project --tag gemini-claude
@@ -149,6 +151,20 @@ func (c *graphCmd) Run(runtime *cliRuntime) error {
 
 func (c *cleanCmd) Run(runtime *cliRuntime) error {
 	return cleanProject(c.Project, c.DryRun, runtime.stdout)
+}
+
+type validateCmd struct {
+	Project  string `default:"." help:"Project directory."`
+	Profiles string `help:"Profiles YAML file or directory (default: <project>/profiles.yml)."`
+	Profile  string `help:"Profile name (default: katabira.yml profile or main)."`
+}
+
+func (c *validateCmd) Help() string {
+	return "Prepare every node and every endpoint as run and serve do before they start: templates, dependencies, schemas, node config, permissions, providers, plugins, endpoint auth, and response bodies. No node runs. Providers and endpoint auth are built, so it needs the same credentials and environment variables as run and serve."
+}
+
+func (c *validateCmd) Run(runtime *cliRuntime) error {
+	return validateProject(runtime.ctx, c.Project, c.Profiles, c.Profile, runtime.stdout)
 }
 
 // contextReader reads from r until ctx is done. A Read that is waiting when

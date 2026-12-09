@@ -281,3 +281,62 @@ func TestDecodeJSONValue(t *testing.T) {
 		t.Fatal("decodeJSONValue accepted data after the JSON value")
 	}
 }
+
+func TestFromJSONDecodesText(t *testing.T) {
+	tests := []struct {
+		name    string
+		written string
+		want    string
+		fails   bool
+	}{
+		{"JSON を入れた文字列を JSON に戻す", `"{\"a\":[1,2]}"`, `{"a":[1,2]}`, false},
+		{"JSON でない文字列はノードの実行時に失敗する", `"hello"`, "", true},
+		{"文字列でない値は失敗する", `{"a":1}`, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dump, resultFile := filepath.Join(dir, "dump"), filepath.Join(dir, "b.json")
+			if err := os.WriteFile(resultFile, []byte(`{"status":"success","output":`+tt.written+`}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("KATABIRA_TEST_DUMP", dump)
+			t.Setenv("KATABIRA_TEST_B", resultFile)
+			project := writeProject(t, map[string]string{
+				"katabira.yml": "config-version: v0\nname: test\n",
+				"nodes/b.sh":   `cat "$KATABIRA_TEST_B" > "$KATABIRA_RESULT_FILE"` + "\n",
+				"nodes/a.sh": "printf '%s' {{ output('b') | fromjson | tojson | shell_quote }} > \"$KATABIRA_TEST_DUMP\"\n" +
+					`printf '{"status":"success","output":"ok"}' > "$KATABIRA_RESULT_FILE"` + "\n",
+			})
+			err := runProject(t.Context(), project, strings.NewReader("go"), io.Discard)
+			if tt.fails {
+				if err == nil || strings.Contains(err.Error(), "prepare") {
+					t.Fatalf("run error = %v; fromjson must fail when the node runs, not while preparing", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(dump)
+			if err != nil || string(data) != tt.want {
+				t.Fatalf("output('b') | fromjson | tojson = %q, %v; want %s", data, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestFromJSONPassesPreparationAndServeStartup(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nendpoints:\n  - path: /hook\n    auth: {type: none}\n    invocation: sync\n" +
+			"    response: {content-type: application/json, body: \"{{ (output('z').summary | fromjson).x | tojson }}\"}\n",
+		"nodes/schema.yml": zOutputSchemaYAML,
+		"nodes/z.sh":       zScriptWritingSummaryCountTags,
+		"nodes/a.sh":       "echo {{ (output('z').summary | fromjson).x | shell_quote }}\n",
+	})
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatalf("prepare error = %v; fromjson of a placeholder must not be decoded", err)
+	}
+	server.close()
+}

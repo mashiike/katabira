@@ -1,12 +1,12 @@
 ---
 name: claude
-description: Anthropic Claudeを比較条件に沿って調べる
+description: Research Anthropic Claude against the comparison criteria
 allowed-tools: WebSearch WebFetch
 metadata:
   tags: "gemini-claude claude-gpt"
 ---
 
-比較条件のノード実行 ID: {{ ref('criteria') }}
+Node execution ID of the comparison criteria: {{ ref('criteria') }}
 
-ReadNodeResult で request と criteria を取得してください。Anthropic Claude について WebSearch でインターネットを調べ、必要なページを WebFetch で確認してから、比較条件ごとの特徴を整理してください。
-WebSearch または WebFetch がエラーになった場合は事前学習済み知識でまとめ、その旨と情報の限界を findings に含めてください。確認できていない最新情報は断定しないでください。
+Read request and criteria with ReadNodeResult. Research Anthropic Claude on the web with WebSearch, check the pages you need with WebFetch, and summarize how it fares on each criterion.
+If WebSearch or WebFetch fails, answer from what you already know and say so in findings, along with the limits of that knowledge. Do not state recent facts you could not confirm as certain.

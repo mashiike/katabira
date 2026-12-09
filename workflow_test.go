@@ -284,7 +284,7 @@ func TestRunWritesRunFormatVersion(t *testing.T) {
 		if err := json.Unmarshal(data, &saved); err != nil {
 			t.Fatalf("%s: %v", file, err)
 		}
-		if saved.RunFormatVersion != "v1" {
+		if saved.RunFormatVersion != "v0" {
 			t.Fatalf("%s run-format-version = %q", file, saved.RunFormatVersion)
 		}
 	}
@@ -319,10 +319,10 @@ func TestResumeRejectsOtherRunFormatVersion(t *testing.T) {
 		wantErr string
 	}{
 		{"成功した result.json に版がない", "nodes/a/result.json", setVersion(nil), "run-format-version"},
-		{"成功した result.json の版が違う", "nodes/a/result.json", setVersion("v0"), "run-format-version"},
-		{"失敗した result.json の版が違う", "nodes/b/result.json", setVersion("v0"), "run-format-version"},
+		{"成功した result.json の版が違う", "nodes/a/result.json", setVersion("v9"), "run-format-version"},
+		{"失敗した result.json の版が違う", "nodes/b/result.json", setVersion("v9"), "run-format-version"},
 		{"selection.json に版がない", "selection.json", setVersion(nil), "run-format-version"},
-		{"selection.json の版が違う", "selection.json", setVersion("v0"), "run-format-version"},
+		{"selection.json の版が違う", "selection.json", setVersion("v9"), "run-format-version"},
 		{"selection.json がない", "selection.json", func(t *testing.T, path string) {
 			t.Helper()
 			if err := os.Remove(path); err != nil {

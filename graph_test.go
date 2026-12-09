@@ -69,8 +69,8 @@ func TestDrawProjectGraph(t *testing.T) {
 	if !strings.Contains(output.String(), "gemini") || !strings.Contains(output.String(), "prepare-report") || strings.Contains(output.String(), "synthesis") {
 		t.Fatalf("depth 1 drawing:\n%s", output.String())
 	}
-	if !strings.Contains(output.String(), "criteria (skill): 入力からLLMの比較条件とレポート保存先を決める") ||
-		!strings.Contains(output.String(), "prepare-report (shell): レポート保存先ディレクトリを作成する") {
+	if !strings.Contains(output.String(), "criteria (skill): Decide the criteria for comparing LLMs and where to save the report") ||
+		!strings.Contains(output.String(), "prepare-report (shell): Create the report directory") {
 		t.Fatalf("node descriptions are missing:\n%s", output.String())
 	}
 	if err := drawProjectGraph(project, "criteria", -1, io.Discard); err == nil {
