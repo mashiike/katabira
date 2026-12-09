@@ -21,18 +21,21 @@ var templateGlobalFunctions = []string{"range", "dict", "namespace", "cycler", "
 
 // nodeTemplateVars are the values a SKILL.md or .sh node template sees.
 // Execute is false while dependencies are collected and true when the node runs.
-// Ref returns where an upstream result is stored; Output returns its output value.
+// Ref returns where an upstream result is stored; Output returns its output
+// value; Input returns the run's input value.
 type nodeTemplateVars struct {
 	Execute  bool
 	RunID    string
 	Ref      func(id string) (string, error)
 	Output   func(id string) (any, error)
+	Input    func() (any, error)
 	Selected func(id string) (bool, error)
 }
 
-// renderNodeTemplate renders a node body with env, ref, output, selected,
-// execute, and run_id. A failed env, ref, or output call fails the render even
-// when the template swallowed the error, as default and list literals do.
+// renderNodeTemplate renders a node body with env, ref, output, input,
+// selected, execute, and run_id. A failed env, ref, output, or input call
+// fails the render even when the template swallowed the error, as default and
+// list literals do.
 func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 	var calls callErrors
 	ref := vars.Ref
@@ -43,6 +46,10 @@ func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 	if output == nil {
 		output = func(string) (any, error) { return nil, fmt.Errorf("output is not available") }
 	}
+	input := vars.Input
+	if input == nil {
+		input = func() (any, error) { return nil, fmt.Errorf("input is not available") }
+	}
 	selected := vars.Selected
 	if selected == nil {
 		selected = func(string) (bool, error) { return false, nil }
@@ -51,6 +58,7 @@ func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 		"env":      calls.recordEnv(),
 		"ref":      calls.record(ref),
 		"output":   calls.recordOutput(output),
+		"input":    calls.recordInput(input),
 		"selected": calls.recordSelected(selected),
 		"execute":  vars.Execute,
 		"run_id":   vars.RunID,
@@ -98,6 +106,16 @@ func (c *callErrors) record(fn func(string) (string, error)) func(string) (strin
 func (c *callErrors) recordOutput(fn func(string) (any, error)) func(string) (any, error) {
 	return func(id string) (any, error) {
 		value, err := fn(id)
+		if err != nil {
+			*c = append(*c, err)
+		}
+		return value, err
+	}
+}
+
+func (c *callErrors) recordInput(fn func() (any, error)) func() (any, error) {
+	return func() (any, error) {
+		value, err := fn()
 		if err != nil {
 			*c = append(*c, err)
 		}

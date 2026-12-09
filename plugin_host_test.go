@@ -473,7 +473,7 @@ func TestRunProjectWithEchoPlugin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := runProjectWithTag(t.Context(), project, strings.NewReader("hello plugin"), io.Discard, "", "", "", ""); err != nil {
+	if err := runProjectWithTag(t.Context(), project, strings.NewReader("hello plugin"), io.Discard, "", "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
@@ -570,7 +570,7 @@ func TestPluginFromGitHubReleaseThroughRunAndServe(t *testing.T) {
 	if err := resolveAndInstallPlugins(t.Context(), project, gh.options(nil, nil), io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := runProjectWithTag(t.Context(), project, strings.NewReader("from a release"), io.Discard, "", "", "", ""); err != nil {
+	if err := runProjectWithTag(t.Context(), project, strings.NewReader("from a release"), io.Discard, "", "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))

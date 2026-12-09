@@ -73,14 +73,18 @@ type node struct {
 
 // runFormatVersion is the format of the JSON files a run writes under its run
 // directory. --resume reads saved files only when they carry this version.
-const runFormatVersion = "v0"
+const runFormatVersion = "v1"
 
 // runSelection is selection.json: the tag and node order a run was started
-// with, which --resume must match.
+// with, which --resume must match, and the media type of the run's input,
+// which --resume reuses so that input() decodes the request as before. The
+// endpoint input schema is not saved, so a run started by serve with one is
+// resumed without it.
 type runSelection struct {
 	RunFormatVersion string   `json:"run-format-version"`
 	Tag              string   `json:"tag"`
 	Nodes            []string `json:"nodes"`
+	InputMediaType   string   `json:"input-media-type"`
 }
 
 // runNodeStatus is state.json: the latest status of every selected node,
@@ -99,7 +103,9 @@ type nodeResult struct {
 }
 
 // nodeResponse is the fixed control response emitted by a Skill or shell node.
-// Its output value is converted to text before it is stored in nodeResult.Raw.
+// Its output value is stored as text in nodeResult.Raw. On success it is also
+// stored in nodeResult.Output: as written for a node without an output schema,
+// and as the object parsed from Raw for a node with one.
 type nodeResponse struct {
 	Status  string          `json:"status"`
 	Output  json.RawMessage `json:"output,omitempty"`
@@ -124,11 +130,7 @@ func parseNodeResponse(data []byte, schema string) (nodeResult, error) {
 		if schema != "" {
 			result.Output = json.RawMessage(result.Raw)
 		} else {
-			encoded, err := json.Marshal(result.Raw)
-			if err != nil {
-				return result, err
-			}
-			result.Output = encoded
+			result.Output = response.Output
 		}
 	}
 	if err := validateNodeResult(result, schema); err != nil {
@@ -235,11 +237,17 @@ func loadNodeSources(nodes map[string]*node) error {
 	return nil
 }
 
+// prepareNodes collects the dependencies of every node for katabira graph,
+// which chooses no endpoint and so knows no input schema.
 func prepareNodes(nodes map[string]*node, runDir string) error {
-	return prepareNodesForSelection(nodes, nodes, runDir)
+	return prepareNodesForSelection(nodes, nodes, runDir, "")
 }
 
-func prepareNodesForSelection(nodes, known map[string]*node, runDir string) error {
+// prepareNodesForSelection collects the dependencies of every node by
+// rendering its template with placeholders: output(id) and input() give the
+// zero values of their schemas (outputPlaceholder). inputSchema is the
+// endpoint input schema, or "" when the input has none.
+func prepareNodesForSelection(nodes, known map[string]*node, runDir, inputSchema string) error {
 	for _, n := range nodes {
 		n.Deps = nil
 		declare := func(function, id string) error {
@@ -274,6 +282,7 @@ func prepareNodesForSelection(nodes, known map[string]*node, runDir string) erro
 				}
 				return outputPlaceholder(nodes[id].Schema)
 			},
+			Input: func() (any, error) { return outputPlaceholder(inputSchema) },
 		})
 		if err != nil {
 			return fmt.Errorf("prepare %s: %w", n.ID, err)
@@ -399,17 +408,18 @@ func runProjectWithResume(ctx context.Context, project string, input io.Reader, 
 }
 
 func runProjectWithOptions(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName string) error {
-	return runProjectWithTag(ctx, project, input, stdout, resumeID, profilesPath, profileName, "")
+	return runProjectWithTag(ctx, project, input, stdout, resumeID, profilesPath, profileName, "", "")
 }
 
 type preparedProject struct {
-	project string
-	cfg     projectConfig
-	profile *selectedProfile
-	nodes   map[string]*node
-	known   map[string]*node
-	order   []string
-	tag     string
+	project     string
+	cfg         projectConfig
+	profile     *selectedProfile
+	nodes       map[string]*node
+	known       map[string]*node
+	order       []string
+	tag         string
+	inputSchema string
 }
 
 func newRunID() (string, error) {
@@ -420,7 +430,19 @@ func newRunID() (string, error) {
 	return time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(nonce[:]), nil
 }
 
-func runProjectWithTag(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName, tag string) error {
+// runProjectWithTag runs the nodes selected by tag once. contentType is the
+// media type of input given with run --content-type; with a JSON media type
+// input must be JSON. A resumed run reuses the media type it was started with.
+func runProjectWithTag(ctx context.Context, project string, input io.Reader, stdout io.Writer, resumeID, profilesPath, profileName, tag, contentType string) error {
+	mediaType := ""
+	if contentType != "" {
+		if resumeID != "" {
+			return fmt.Errorf("--content-type cannot be used with --resume; a resumed run keeps the content type it was started with")
+		}
+		if mediaType = inputMediaType(contentType); mediaType == "" {
+			return fmt.Errorf("invalid content type %q", contentType)
+		}
+	}
 	runID := resumeID
 	if runID == "" {
 		var err error
@@ -431,19 +453,20 @@ func runProjectWithTag(ctx context.Context, project string, input io.Reader, std
 	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
 		return fmt.Errorf("invalid run ID %q", runID)
 	}
-	plan, err := prepareProject(ctx, project, profilesPath, profileName, tag, runID, false)
+	plan, err := prepareProject(ctx, project, profilesPath, profileName, tag, "", runID, false)
 	if err != nil {
 		return err
 	}
 	defer plan.profile.closeProviders()
-	return runPreparedProject(ctx, plan, input, stdout, resumeID, runID)
+	return runPreparedProject(ctx, plan, input, mediaType, stdout, resumeID, runID)
 }
 
 // prepareProject loads the project and builds the providers of the selected
-// nodes, starting their plugins. serving is true for serve, which refuses
-// local plugins. The caller stops started plugins with
+// nodes, starting their plugins. inputSchema is the JSON Schema of an
+// endpoint's input, or "" when the input has none. serving is true for serve,
+// which refuses local plugins. The caller stops started plugins with
 // plan.profile.closeProviders.
-func prepareProject(ctx context.Context, project, profilesPath, profileName, tag, runID string, serving bool) (*preparedProject, error) {
+func prepareProject(ctx context.Context, project, profilesPath, profileName, tag, inputSchema, runID string, serving bool) (*preparedProject, error) {
 	project, err := filepath.Abs(project)
 	if err != nil {
 		return nil, err
@@ -484,7 +507,7 @@ func prepareProject(ctx context.Context, project, profilesPath, profileName, tag
 			return nil, fmt.Errorf("tag %q matches no nodes", tag)
 		}
 	}
-	if err := prepareNodesForSelection(nodes, known, runDir); err != nil {
+	if err := prepareNodesForSelection(nodes, known, runDir, inputSchema); err != nil {
 		return nil, err
 	}
 	var providers []string
@@ -499,36 +522,42 @@ func prepareProject(ctx context.Context, project, profilesPath, profileName, tag
 		return nil, err
 	}
 	order, _ := topoOrder(nodes)
-	return &preparedProject{project: project, cfg: cfg, profile: profile, nodes: nodes, known: known, order: order, tag: tag}, nil
+	return &preparedProject{project: project, cfg: cfg, profile: profile, nodes: nodes, known: known, order: order, tag: tag, inputSchema: inputSchema}, nil
 }
 
-func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string) error {
-	_, err := executePreparedProject(ctx, plan, input, stdout, resumeID, runID, false)
+func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, mediaType string, stdout io.Writer, resumeID, runID string) error {
+	_, err := executePreparedProject(ctx, plan, input, mediaType, stdout, resumeID, runID, false)
 	return err
 }
 
-func executePreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, stdout io.Writer, resumeID, runID string, allowEmpty bool) (map[string]nodeResult, error) {
+// executePreparedProject runs plan once. mediaType is the media type of input
+// for a new run, in lower case without parameters; a resumed run reads it from
+// selection.json instead.
+func executePreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, mediaType string, stdout io.Writer, resumeID, runID string, allowEmpty bool) (map[string]nodeResult, error) {
 	project, cfg, profile, nodes, order := plan.project, plan.cfg, plan.profile, plan.nodes, plan.order
 	ctx = withSelectedProfile(ctx, profile)
 	selectedProfilePath := profile.Path
 	runDir := runDirectory(project, runID)
-	var request []byte
+	var body []byte
 	var err error
 	if resumeID == "" {
-		request, err = io.ReadAll(input)
+		body, err = io.ReadAll(input)
 		if err != nil {
 			return nil, err
 		}
-		if !allowEmpty && len(bytes.TrimSpace(request)) == 0 {
+		if !allowEmpty && len(bytes.TrimSpace(body)) == 0 {
 			return nil, fmt.Errorf("stdin is empty")
+		}
+		if isJSONMediaType(mediaType) && !json.Valid(body) {
+			return nil, fmt.Errorf("input is not valid JSON for content type %s", mediaType)
 		}
 		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), request, 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
 			return nil, err
 		}
-		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order}); err != nil {
+		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order, InputMediaType: mediaType}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -549,11 +578,13 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 		if selection.Tag != plan.tag || !slices.Equal(selection.Nodes, order) {
 			return nil, fmt.Errorf("resume selection differs from saved run")
 		}
-		request, err = os.ReadFile(filepath.Join(runDir, "input.txt"))
+		body, err = os.ReadFile(filepath.Join(runDir, "input.txt"))
 		if err != nil {
 			return nil, err
 		}
+		mediaType = selection.InputMediaType
 	}
+	request := newRunRequest(plan.inputSchema, mediaType, body)
 	results := map[string]nodeResult{}
 	state := runNodeStatus{RunFormatVersion: runFormatVersion, NodeStatus: map[string]string{}}
 	for _, id := range order {
@@ -623,7 +654,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			if err != nil {
 				return nil, err
 			}
-			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, string(request), plan.tag != "" || allowEmpty)
+			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
 			after, err := protectedDigest(project, runDir, written, selectedProfilePath)
 			if err != nil {
 				return nil, err
@@ -632,7 +663,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 				result = nodeResult{Status: "failed", Remarks: "node changed protected files: " + strings.Join(changedProtected, ", ")}
 			}
 		} else if !blocked {
-			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, string(request), plan.tag != "" || allowEmpty)
+			result = executeNode(ctx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
 		}
 		if ctx.Err() != nil && result.Status == "failed" && !blocked {
 			remarks := "run canceled: " + ctx.Err().Error()
@@ -700,7 +731,7 @@ func logNodeResult(runID, id, kind string, result nodeResult, elapsed time.Durat
 	}
 }
 
-func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, nodes, known map[string]*node, results map[string]nodeResult, cfg projectConfig, input string, strictRefs bool) nodeResult {
+func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, nodes, known map[string]*node, results map[string]nodeResult, cfg projectConfig, request runRequest, strictRefs bool) nodeResult {
 	checkUpstream := func(function, id string) error {
 		if strictRefs && !slices.Contains(n.Deps, id) {
 			return fmt.Errorf("%s %q was not declared during preparation", function, id)
@@ -731,6 +762,7 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 			}
 			return decodeOutputValue(nodes[id].Schema, results[id].Output)
 		},
+		Input: request.value,
 	})
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: "render: " + err.Error()}
@@ -745,7 +777,7 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 	if n.Kind == "shell" {
 		return runShell(ctx, project, nodeDir, rendered, n.Schema)
 	}
-	return runSkill(ctx, project, runDir, nodeDir, n, rendered, cfg, input)
+	return runSkill(ctx, project, runDir, nodeDir, n, rendered, cfg, request.text)
 }
 
 func runIDFromDir(dir string) string { return filepath.Base(dir) }
@@ -803,11 +835,11 @@ func validateNodeResult(result nodeResult, schema string) error {
 		if err := validateOutput(schema, result.Output); err != nil {
 			return fmt.Errorf("output schema: %w", err)
 		}
-		if schema == "" {
-			var text string
-			if err := json.Unmarshal(result.Output, &text); err != nil || text != result.Raw {
-				return fmt.Errorf("output without a schema must be the raw text")
-			}
+		if bytes.Equal(bytes.TrimSpace(result.Output), []byte("null")) {
+			return fmt.Errorf("success result has no output")
+		}
+		if !json.Valid(result.Output) {
+			return fmt.Errorf("output is not JSON")
 		}
 	case "failed", "skip_downstream":
 	default:

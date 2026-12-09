@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nikolalohinski/gonja/v2/exec"
 	"gopkg.in/yaml.v3"
 )
 
@@ -219,10 +220,10 @@ func parseOutputSchemaShape(schema string) (outputSchemaShape, error) {
 // before node id has run. For a node with an output schema it is an object
 // with every field, optional ones included, set to the zero value of its type;
 // an array holds one zero item so that [0] does not fail. For a node
-// without a schema it is "".
+// without a schema it is unknownShapePlaceholder.
 func outputPlaceholder(schema string) (any, error) {
 	if schema == "" {
-		return "", nil
+		return unknownShapePlaceholder{}, nil
 	}
 	shape, err := parseOutputSchemaShape(schema)
 	if err != nil {
@@ -248,6 +249,26 @@ func outputPlaceholder(schema string) (any, error) {
 	return value, nil
 }
 
+// unknownShapePlaceholder stands for a value whose shape no schema declares,
+// such as output(id) of a node without an output schema or input() without an
+// endpoint input schema, while templates are prepared. Reading its fields is
+// discouraged but allowed, so it answers every field and item with itself and
+// a misspelled field fails only when the node runs.
+type unknownShapePlaceholder struct{}
+
+// GetAttribute answers value.name with the placeholder.
+func (unknownShapePlaceholder) GetAttribute(string) (*exec.Value, bool) {
+	return exec.AsValue(unknownShapePlaceholder{}), true
+}
+
+// GetItem answers value[key] with the placeholder.
+func (unknownShapePlaceholder) GetItem(any) (*exec.Value, bool) {
+	return exec.AsValue(unknownShapePlaceholder{}), true
+}
+
+// String renders the placeholder as an empty string.
+func (unknownShapePlaceholder) String() string { return "" }
+
 func zeroOutputValue(fieldType string) (any, error) {
 	switch fieldType {
 	case "string":
@@ -266,14 +287,15 @@ func zeroOutputValue(fieldType string) (any, error) {
 // For a node with an output schema it is an object holding every schema
 // field: integer fields are int64 so that templates print 3 rather than 3.0,
 // and optional fields missing from the output are nil. For a node without a
-// schema it is the output text.
+// schema it is the JSON value the node wrote as its output, decoded by
+// decodeJSONValue.
 func decodeOutputValue(schema string, output json.RawMessage) (any, error) {
 	if schema == "" {
-		var text string
-		if err := json.Unmarshal(output, &text); err != nil {
+		value, err := decodeJSONValue(output)
+		if err != nil {
 			return nil, fmt.Errorf("output: %w", err)
 		}
-		return text, nil
+		return value, nil
 	}
 	shape, err := parseOutputSchemaShape(schema)
 	if err != nil {
@@ -314,6 +336,45 @@ func decodeOutputValue(schema string, output json.RawMessage) (any, error) {
 		value[name] = converted
 	}
 	return value, nil
+}
+
+// decodeJSONValue decodes one JSON value for a template. Integers that fit in
+// int64 become int64 so that templates print 3 rather than 3.0; every other
+// number stays a json.Number holding its JSON text, so that no digit is lost.
+// Objects, arrays, strings, booleans, and null keep their JSON shape, so tojson
+// gives the same JSON back.
+func decodeJSONValue(data []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, fmt.Errorf("after the JSON value: %w", err)
+		}
+		return nil, fmt.Errorf("unexpected data after the JSON value")
+	}
+	return convertJSONIntegers(value), nil
+}
+
+func convertJSONIntegers(value any) any {
+	switch value := value.(type) {
+	case json.Number:
+		if integer, err := value.Int64(); err == nil {
+			return integer
+		}
+	case map[string]any:
+		for key, item := range value {
+			value[key] = convertJSONIntegers(item)
+		}
+	case []any:
+		for i, item := range value {
+			value[i] = convertJSONIntegers(item)
+		}
+	}
+	return value
 }
 
 func convertOutputValue(fieldType string, raw any) (any, error) {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -109,7 +110,7 @@ func TestOutputInsideValueBranchIsNotDeclared(t *testing.T) {
 		"nodes/b.sh":       `printf '{"status":"success","output":"b"}' > "$KATABIRA_RESULT_FILE"` + "\n",
 		"nodes/c.sh":       "{% if output('a').flag %}echo {{ output('b') | shell_quote }}{% endif %}\n" + `printf '{"status":"success","output":"c"}' > "$KATABIRA_RESULT_FILE"` + "\n",
 	})
-	if err := runProjectWithTag(t.Context(), project, strings.NewReader("go"), io.Discard, "", "", "", "t"); err == nil {
+	if err := runProjectWithTag(t.Context(), project, strings.NewReader("go"), io.Discard, "", "", "", "t", ""); err == nil {
 		t.Fatal("run succeeded; want c to fail")
 	}
 	c := readNodeResult(t, project, onlyRunID(t, project), "c")
@@ -134,7 +135,7 @@ func TestOutputReadsSavedResultsOnResume(t *testing.T) {
 	if err := os.WriteFile(marker, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := runProjectWithTag(t.Context(), project, nil, io.Discard, runID, "", "", ""); err != nil {
+	if err := runProjectWithTag(t.Context(), project, nil, io.Discard, runID, "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if a := readNodeResult(t, project, runID, "a"); a.Status != "success" || a.Raw != "3" {
@@ -182,5 +183,101 @@ func TestDecodeOutputValueConvertsBySchema(t *testing.T) {
 	zeroList, ok := zero["list"].([]any)
 	if !ok || len(zeroList) != 1 || zero["n"] != int64(0) {
 		t.Fatalf("placeholder = %#v", placeholder)
+	}
+}
+
+func TestOutputWithoutSchemaKeepsWrittenJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		written string
+		tojson  string
+		printed string
+	}{
+		{"オブジェクトはオブジェクトのまま", `{"a":1}`, `{"a":1}`, ""},
+		{"JSON を入れた文字列は文字列のまま", `"{\"a\":1}"`, `"{\"a\":1}"`, `{"a":1}`},
+		{"文字列", `"hello"`, `"hello"`, "hello"},
+		{"整数は 123.0 でなく 123", `123`, `123`, "123"},
+		{"小数", `1.5`, `1.5`, "1.5"},
+		{"配列", `[1,"a",{"b":2.5}]`, `[1,"a",{"b":2.5}]`, ""},
+		{"真偽値", `true`, `true`, ""},
+		{"int64 に収まらない整数は桁を保つ", `12345678901234567890`, `12345678901234567890`, "12345678901234567890"},
+		{"1.0 は 1.0 のまま", `1.0`, `1.0`, "1.0"},
+		{"float64 に収まらない数も JSON のまま", `1e400`, `1e400`, "1e400"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dump, resultFile := filepath.Join(dir, "dump"), filepath.Join(dir, "b.json")
+			if err := os.WriteFile(resultFile, []byte(`{"status":"success","output":`+tt.written+`}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("KATABIRA_TEST_DUMP", dump)
+			t.Setenv("KATABIRA_TEST_B", resultFile)
+			project := writeProject(t, map[string]string{
+				"katabira.yml": "config-version: v0\nname: test\n",
+				"nodes/b.sh":   `cat "$KATABIRA_TEST_B" > "$KATABIRA_RESULT_FILE"` + "\n",
+				"nodes/a.sh": "printf '%s\\n%s' {{ output('b') | tojson | shell_quote }} {{ output('b') | string | shell_quote }} > \"$KATABIRA_TEST_DUMP\"\n" +
+					`printf '{"status":"success","output":"ok"}' > "$KATABIRA_RESULT_FILE"` + "\n",
+			})
+			if err := runProject(t.Context(), project, strings.NewReader("go"), io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(dump)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tojson, printed, _ := strings.Cut(string(data), "\n")
+			if tojson != tt.tojson {
+				t.Errorf("output('b') | tojson = %s, want %s", tojson, tt.tojson)
+			}
+			if tt.printed != "" && printed != tt.printed {
+				t.Errorf("output('b') printed = %q, want %q", printed, tt.printed)
+			}
+		})
+	}
+}
+
+func TestOutputFieldsWithoutSchemaAreReadWhenTheNodeRuns(t *testing.T) {
+	dump := filepath.Join(t.TempDir(), "dump")
+	t.Setenv("KATABIRA_TEST_DUMP", dump)
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\n",
+		"nodes/b.sh":   `printf '{"status":"success","output":{"a":1}}' > "$KATABIRA_RESULT_FILE"` + "\n",
+		"nodes/a.sh": "printf '%s' {{ output('b').a | shell_quote }} > \"$KATABIRA_TEST_DUMP\"\n" +
+			`printf '{"status":"success","output":"ok"}' > "$KATABIRA_RESULT_FILE"` + "\n",
+	})
+	if err := runProject(t.Context(), project, strings.NewReader("go"), io.Discard); err != nil {
+		t.Fatalf("run error = %v; reading a field of an output without a schema is discouraged but allowed", err)
+	}
+	data, err := os.ReadFile(dump)
+	if err != nil || string(data) != "1" {
+		t.Fatalf("output('b').a = %q, %v; want 1", data, err)
+	}
+}
+
+func TestOutputNullIsNoOutput(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\n",
+		"nodes/b.sh":   `printf '{"status":"success","output":null}' > "$KATABIRA_RESULT_FILE"` + "\n",
+	})
+	if err := runProject(t.Context(), project, strings.NewReader("go"), io.Discard); err == nil {
+		t.Fatal("run succeeded; a success result whose output is null has no output")
+	}
+	if b := readNodeResult(t, project, onlyRunID(t, project), "b"); b.Status != "failed" || !strings.Contains(b.Remarks, "no output") {
+		t.Fatalf("b = %+v", b)
+	}
+}
+
+func TestDecodeJSONValue(t *testing.T) {
+	got, err := decodeJSONValue([]byte(`{"a":[1,{"b":2.5}],"c":null,"d":12345678901234567890}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"a": []any{int64(1), map[string]any{"b": json.Number("2.5")}}, "c": nil, "d": json.Number("12345678901234567890")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decodeJSONValue = %#v, want %#v; nested integers must become int64 and other numbers keep their text", got, want)
+	}
+	if _, err := decodeJSONValue([]byte(`1 2`)); err == nil {
+		t.Fatal("decodeJSONValue accepted data after the JSON value")
 	}
 }

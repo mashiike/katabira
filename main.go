@@ -43,11 +43,12 @@ type initCmd struct {
 }
 
 type runCmd struct {
-	Project  string `default:"." help:"Project directory."`
-	Profiles string `help:"Profiles YAML file or directory (default: <project>/profiles.yml)."`
-	Profile  string `help:"Profile name (default: katabira.yml profile or main)."`
-	Resume   string `help:"Resume a run ID, reusing successful node results."`
-	Tag      string `help:"Run only nodes carrying this tag."`
+	Project     string `default:"." help:"Project directory."`
+	Profiles    string `help:"Profiles YAML file or directory (default: <project>/profiles.yml)."`
+	Profile     string `help:"Profile name (default: katabira.yml profile or main)."`
+	Resume      string `help:"Resume a run ID, reusing successful node results."`
+	Tag         string `help:"Run only nodes carrying this tag."`
+	ContentType string `help:"Media type of the request, such as application/json, which makes input() return the JSON value (default: text)."`
 }
 
 type serveCmd struct {
@@ -100,7 +101,7 @@ func (c *initCmd) Help() string {
 }
 
 func (c *runCmd) Help() string {
-	return "Read a request from standard input, execute the selected nodes, and save run artifacts under .katabira/runs/. Omit --tag to run all nodes. In a terminal, type one line and press Enter. Pipe or redirect a file for multiline requests. Use --resume to continue a previous run."
+	return "Read a request from standard input, execute the selected nodes, and save run artifacts under .katabira/runs/. Omit --tag to run all nodes. In a terminal, type one line and press Enter. Pipe or redirect a file for multiline requests. Use --content-type application/json to pass a JSON request that input() returns as a JSON value. Use --resume to continue a previous run."
 }
 
 func (c *serveCmd) Help() string {
@@ -135,7 +136,7 @@ func (c *runCmd) Run(runtime *cliRuntime) error {
 			return err
 		}
 	}
-	return runProjectWithTag(runtime.ctx, c.Project, input, runtime.stdout, c.Resume, c.Profiles, c.Profile, c.Tag)
+	return runProjectWithTag(runtime.ctx, c.Project, input, runtime.stdout, c.Resume, c.Profiles, c.Profile, c.Tag, c.ContentType)
 }
 
 func (c *serveCmd) Run(runtime *cliRuntime) error {

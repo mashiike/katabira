@@ -8,7 +8,7 @@ katabira is a CLI that runs a workflow of LLM agent skills and shell scripts as 
 - Every run keeps its input, node results, and traces under `.katabira/runs/`, and an interrupted run can be resumed.
 - `katabira serve` starts runs from authenticated webhooks, locally or on AWS Lambda.
 
-katabira is at v0.0.0: the project file format (`config-version: v0`) and the run file format (`run-format-version: v0`) may still change.
+katabira is at v0.0.0: the project file format (`config-version: v0`) and the run file format (`run-format-version: v1`) may still change.
 
 ## Install
 
@@ -47,7 +47,7 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
 |---|---|
 | `katabira init [dir]` | Create a sample project. |
 | `katabira skills install` | Install the bundled project editing skill. Flags: `--project` (default `.`), `--skills-dir` (default `.agents/skills`). |
-| `katabira run` | Read a request from standard input and run the workflow once. In a terminal, type one line; pipe a file for multi-line requests. Flags: `--project`, `--tag`, `--resume <run-id>`, `--profiles`, `--profile`. |
+| `katabira run` | Read a request from standard input and run the workflow once. In a terminal, type one line; pipe a file for multi-line requests. Flags: `--project`, `--tag`, `--content-type` (for example `application/json`; default text), `--resume <run-id>`, `--profiles`, `--profile`. |
 | `katabira serve` | Serve the webhook endpoints in `katabira.yml`. Flags: `--project`, `--listen` (default `127.0.0.1:8080`), `--profiles`, `--profile`. |
 | `katabira graph [node]` | Draw the dependency graph, optionally around one node (`--depth`, default 2). |
 | `katabira clean` | Remove run artifacts. `--dry-run` shows what would be removed. |
@@ -242,7 +242,7 @@ checksum:
 3. Run nodes one at a time in dependency order. A node whose upstream did not succeed is `skipped`.
 4. Save each node's result to `.katabira/runs/<run-id>/nodes/<id>/result.json`.
 
-A result has `status` (`success`, `failed`, `skipped`, `skip_downstream`, or `canceled`), `raw` (the original text), `output` (the validated object, or the text when the node has no schema), and `remarks`. The run fails when any node failed.
+A result has `status` (`success`, `failed`, `skipped`, `skip_downstream`, or `canceled`), `raw` (the original text), `output` (the JSON value the node wrote, validated against its schema when it has one), and `remarks`. The run fails when any node failed.
 
 ### Templates
 
@@ -251,7 +251,8 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 | Name | Meaning |
 |---|---|
 | `ref('id')` | Depend on node `id`. In a shell node it renders the path of the upstream `result.json`; in a Skill node it renders an ID that the `ReadNodeResult` tool accepts. |
-| `output('id')` | Depend on node `id` and use its `output` value: an object with every schema field when `id` has an output schema (integer fields are integers; optional fields that are missing are `none`), otherwise the output text. |
+| `output('id')` | Depend on node `id` and use its `output` value: an object with every schema field when `id` has an output schema (integer fields are integers; optional fields that are missing are `none`), otherwise the JSON value the node wrote, such as an object or a string. |
+| `input()` | The run's request: an object with every field of the endpoint's `input` schema; without a schema, the JSON value of a request sent as `application/json` (or another `+json` type), and the text of any other request. `katabira run` reads standard input as text unless `--content-type application/json` is given. |
 | `selected('id')` | Whether `id` is selected in this run, so a shared node can `ref()` or `output()` only the selected branches. |
 | `env('NAME', 'default')` | An environment variable. |
 | `execute` | `false` while dependencies are collected, `true` when the node runs. |
@@ -260,7 +261,7 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 
 Undefined variables are errors. `if`, `for`, `set`, and `raw` are available; `include`, `extends`, `import`, and `macro` are disabled. Wrap literal `{{ }}` in `{% raw %}`.
 
-While dependencies are collected, `output('id')` returns zero values: `""`, `0`, `false`, and one-item arrays. A misspelled field therefore fails before any node runs, and so does any index into a string or an index other than `[0]` into an array, such as `tags[1]` or `tags[-1]`; check the length first (`{% if output('a').tags | length > 1 %}`). It also means that a `ref()` or `output()` call reached only through a branch on an output value, such as `{% if output('a').flag %}{{ output('b') }}{% endif %}`, is not collected as a dependency. With `--tag` and under `serve` such a call fails as undeclared; without a tag it fails unless the node already ran. Call every `ref()` and `output()` outside value branches.
+Reading fields of `output()` and `input()`, such as `input().channel`, works but is discouraged, because it breaks when the upstream node or the request changes shape; pass the value whole with `tojson` and read it inside the node instead. While dependencies are collected, `output('id')` and `input()` return the zero values of their schemas: `""`, `0`, `false`, and one-item arrays. A value without a schema answers every field then, so a misspelled field of it fails only when the node runs. With a schema, a misspelled field fails before any node runs, and so does any index into a string or an index other than `[0]` into an array, such as `tags[1]` or `tags[-1]`; check the length first (`{% if output('a').tags | length > 1 %}`). It also means that a `ref()` or `output()` call reached only through a branch on an output value, such as `{% if output('a').flag %}{{ output('b') }}{% endif %}`, is not collected as a dependency. With `--tag` and under `serve` such a call fails as undeclared; without a tag it fails unless the node already ran. Call every `ref()` and `output()` outside value branches.
 
 ### Shell nodes
 
@@ -275,17 +276,17 @@ mkdir -p -- "$report_dir"
 jq -n --arg dir "$report_dir" '{status:"success", output:{report_dir:$dir}}' > "$KATABIRA_RESULT_FILE"
 ```
 
-Quote every `ref()`, `output()`, and `env()` value with `shell_quote`; upstream output may come from an LLM that read untrusted input. `output()` puts the value itself into the script, so a missing quote lets that output run as commands. Pass an object through `tojson` first: `{{ output('criteria') | tojson | shell_quote }}`.
+Quote every `ref()`, `output()`, `input()`, and `env()` value with `shell_quote`; the request comes from outside, and upstream output may come from an LLM that read untrusted input. `output()` and `input()` put the value itself into the script, so a missing quote lets that value run as commands. Pass them through `tojson` first, with or without a schema, since the value may be an object: `{{ output('criteria') | tojson | shell_quote }}`, `{{ input() | tojson | shell_quote }}`. Without `tojson`, an object is printed in a Python-like form that is not JSON.
 
 ### Skill nodes
 
 A Skill node runs an LLM agent with the rendered `SKILL.md` body as its instruction. The agent ends with a JSON object `{"status": ..., "output": ..., "remarks": ...}`, where `status` is `success`, `failed`, or `skip_downstream`.
 
-`output('id')` writes the upstream value into the instruction itself, where instructions hidden in it are most likely to be followed. Use it for short values you trust; for upstream output that came from untrusted input, use `ref('id')` and let the agent read it with `ReadNodeResult`.
+The request is the agent's first message. `output('id')` and `input()` write their values into the instruction itself, where instructions hidden in them are most likely to be followed. Use it for short values you trust; for upstream output that came from untrusted input, use `ref('id')` and let the agent read it with `ReadNodeResult`.
 
 ### Resuming
 
-`katabira run --resume <run-id>` continues a run: successful node results are reused, and every other node runs again. A run written in another run format is refused.
+`katabira run --resume <run-id>` continues a run: successful node results are reused, and every other node runs again. The run keeps the request and its content type; `--content-type` cannot be given with `--resume`. A run written in another run format is refused.
 
 ### Interrupting
 
@@ -304,7 +305,7 @@ allowed-tools: Read Grep Edit(reports/**) Bash(git status) Bash(jq:*) WebSearch
 - A Skill node that changes a protected file fails, and the run stops.
 - Bash accepts only plain commands joined by `&&`, `||`, `;`, and `|`. Deny rules apply to redirection targets and to the file operands of `cat`, `head`, `tail`, `sed`, and `tee`, as in Claude Code.
 - Bash rules are not a security boundary around files: other commands (`grep -r .`, `tar`, scripts) can still read denied files, and GNU sed's `e` command runs any command. Commands such as `cp` can also replace a shell node, which katabira later runs with its full environment, or a plugin executable, which receives the plugin's `profiles.yml` entry. Give Skills that read untrusted input narrow `Bash(...)` rules, or none.
-- The Bash tool sees only `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, and the variables listed in `bash-envs`.
+- The Bash tool sees only `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, and the variables listed in `bash-envs`.
 - `WebFetch` refuses private, loopback, link-local, and carrier-grade NAT addresses.
 
 ## Webhooks
@@ -329,6 +330,16 @@ serve:
 
 - `methods` defaults to `[POST]`; GET, POST, PUT, PATCH, and DELETE are supported, and OPTIONS responds automatically.
 - Omit `tag` to run every node. Omit `input` to accept a free-form body; with `input`, the body must be a JSON object matching the same field schema as node `output`.
+- The request's `Content-Type` decides what `input()` returns:
+
+  | Endpoint | `Content-Type` | Result |
+  |---|---|---|
+  | with `input` | `application/json` or another `+json` type | the validated object; a body that does not match gets `422` |
+  | with `input` | anything else, or none | `415`, and no run is created |
+  | without `input` | `application/json` or another `+json` type | the JSON value; a body that is not JSON gets `400` |
+  | without `input` | anything else, or none | the body as text, even when it looks like JSON |
+
+  `curl --data` sends `application/x-www-form-urlencoded`, so add `-H 'Content-Type: application/json'` for JSON requests.
 - Every endpoint DAG is validated before the server starts.
 - Headers must arrive within 10 seconds and the whole request within `read-timeout`. Bodies over 10 MiB get `413`.
 - Requests beyond `max-concurrent-runs` get `429` and create no run. Runs are not queued.
@@ -439,6 +450,7 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 - A run whose process is killed (SIGKILL, a Lambda timeout) keeps `run.json` at `accepted`.
 - There is no HTTP API for run status; read `run.json`.
 - MCP servers are not supported yet.
+- `katabira run --resume` does not know the endpoint of a run that `serve` started: `input()` then decodes the request without the endpoint's `input` schema, so optional fields that the request left out are missing instead of `none`.
 - `katabira deps` installs plugins only from GitHub Releases on github.com, by exact version, for Linux, macOS, and FreeBSD.
 - A plugin built with `pkg/katabiraplugin` exits when katabira is killed with SIGKILL. A plugin written another way keeps running after that unless it watches for its parent itself.
 

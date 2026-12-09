@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -188,7 +189,7 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 				return nil, fmt.Errorf("endpoint %s input: %w", ep.Path, err)
 			}
 		}
-		plan, err := prepareProject(ctx, project, profilesPath, profileName, ep.Tag, "startup", true)
+		plan, err := prepareProject(ctx, project, profilesPath, profileName, ep.Tag, schema, "startup", true)
 		if err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ep.Path, err)
 		}
@@ -240,6 +241,7 @@ func validateExecutableRefs(plan *preparedProject) error {
 				}
 				return outputPlaceholder(plan.nodes[dep].Schema)
 			},
+			Input: func() (any, error) { return outputPlaceholder(plan.inputSchema) },
 		})
 		if err != nil {
 			return fmt.Errorf("node %s execute template: %w", id, err)
@@ -464,12 +466,32 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			}
 			return
 		}
+		mediaType := inputMediaType(r.Header.Get("Content-Type"))
 		if len(body) == 0 && r.Method == http.MethodGet && ep.inputSchema == "" {
 			body = []byte(r.URL.RawQuery)
+			mediaType = ""
 		}
-		if ep.inputSchema != "" {
+		switch {
+		case ep.inputSchema != "":
+			if !isJSONMediaType(mediaType) {
+				http.Error(w, "input must be sent as application/json", http.StatusUnsupportedMediaType)
+				return
+			}
+			if !json.Valid(body) {
+				http.Error(w, "input is not valid JSON", http.StatusUnprocessableEntity)
+				return
+			}
 			if err := validateOutput(ep.inputSchema, body); err != nil {
 				http.Error(w, "input: "+err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+			if _, err := decodeInputValue(ep.inputSchema, mediaType, body); err != nil {
+				http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+		case isJSONMediaType(mediaType):
+			if !json.Valid(body) {
+				http.Error(w, "input is not valid JSON", http.StatusBadRequest)
 				return
 			}
 		}
@@ -527,7 +549,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 				}
 			}()
 			var output bytes.Buffer
-			results, err := executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), &output, "", id, true)
+			results, err := executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), mediaType, &output, "", id, true)
 			status = "success"
 			switch {
 			case errors.Is(err, errRunCanceled):

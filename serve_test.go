@@ -45,7 +45,7 @@ func TestSampleEndpointsBuildTwoModelDAGs(t *testing.T) {
 			t.Errorf("%s: synthesis deps = %v", ep.config.Tag, ep.plan.nodes["synthesis"].Deps)
 		}
 	}
-	all, err := prepareProject(t.Context(), project, "", "", "", "all", false)
+	all, err := prepareProject(t.Context(), project, "", "", "", "", "all", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +82,9 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		if path == "/one" {
+			r.Header.Set("Content-Type", "application/json")
+		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w
@@ -114,7 +117,7 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 		t.Fatalf("unselected node b exists: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(runDir, "run.json"))
-	if err != nil || !strings.Contains(string(data), `"status": "success"`) || !strings.Contains(string(data), `"run-format-version": "v0"`) {
+	if err != nil || !strings.Contains(string(data), `"status": "success"`) || !strings.Contains(string(data), `"run-format-version": "v1"`) {
 		t.Fatalf("run status: %s %v", data, err)
 	}
 	all := request(http.MethodPost, "/all", "free text")
@@ -180,7 +183,7 @@ func TestRunTagExecutesOnlyTaggedNodes(t *testing.T) {
 		"nodes/a.sh":       "printf '{\"status\":\"success\",\"output\":\"a\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 		"nodes/b.sh":       "printf '{\"status\":\"success\",\"output\":\"b\"}' > \"$KATABIRA_RESULT_FILE\"\n",
 	})
-	if err := runProjectWithTag(context.Background(), project, strings.NewReader("hello"), io.Discard, "", "", "", "one"); err != nil {
+	if err := runProjectWithTag(context.Background(), project, strings.NewReader("hello"), io.Discard, "", "", "", "one", ""); err != nil {
 		t.Fatal(err)
 	}
 	runs, err := os.ReadDir(filepath.Join(project, ".katabira", "runs"))
@@ -310,6 +313,9 @@ func TestServeLimitsConcurrentRuns(t *testing.T) {
 	send := func(path, body, authorization string) int {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		if path == "/typed" {
+			r.Header.Set("Content-Type", "application/json")
+		}
 		if authorization != "" {
 			r.Header.Set("Authorization", authorization)
 		}

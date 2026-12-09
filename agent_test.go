@@ -152,9 +152,11 @@ func TestRunSkillWriteToolHonorsProtection(t *testing.T) {
 	if models := *profileFromContext(ctx).builtProviders["gemini"].(fakeProvider).models; !slices.Equal(models, []string{"m"}) {
 		t.Fatalf("requested models = %v, want [m]", models)
 	}
-	var textOutput string
-	if err := json.Unmarshal(got.Output, &textOutput); err != nil || textOutput != got.Raw || got.Raw != `{"report_path":"reports/2026/report.md"}` {
-		t.Fatalf("outputs = %+v", got)
+	var objectOutput struct {
+		ReportPath string `json:"report_path"`
+	}
+	if err := json.Unmarshal(got.Output, &objectOutput); err != nil || objectOutput.ReportPath != "reports/2026/report.md" || got.Raw != `{"report_path":"reports/2026/report.md"}` {
+		t.Fatalf("outputs = %+v; a node without a schema keeps the object it wrote", got)
 	}
 	if data, err := os.ReadFile(filepath.Join(project, "reports", "2026", "report.md")); err != nil || string(data) != "# report\n" {
 		t.Fatalf("report = %q, %v", data, err)
