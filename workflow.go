@@ -72,6 +72,7 @@ type node struct {
 	Config       nodeConfig
 	Meta         skillMeta
 	AllowRules   []permissionRule
+	MCPServers   map[string]mcpServer
 }
 
 // runFormatVersion is the format of the JSON files a run writes under its run
@@ -620,6 +621,9 @@ func prepareProject(ctx context.Context, project, profilesPath, profileName, tag
 		if len(nodes) == 0 {
 			return nil, fmt.Errorf("tag %q matches no nodes", tag)
 		}
+	}
+	if err := loadNodeMCPConfigs(project, nodes); err != nil {
+		return nil, err
 	}
 	if err := prepareNodesForSelection(nodes, known, runDir, inputSchema); err != nil {
 		return nil, err

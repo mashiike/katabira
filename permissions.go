@@ -139,6 +139,15 @@ func parseRule(token string, forDeny bool) (permissionRule, error) {
 		if hasPattern {
 			return permissionRule{}, fmt.Errorf("rule %q: %s takes no pattern", token, name)
 		}
+	case "MCP":
+		server, tool, ok := strings.Cut(pattern, ":")
+		if !hasPattern || !ok || server == "" || tool == "" || strings.Contains(tool, ":") {
+			return permissionRule{}, fmt.Errorf("rule %q: MCP requires server:tool or server:*", token)
+		}
+		if forDeny {
+			return permissionRule{}, fmt.Errorf("rule %q: deny supports Read, Edit, and Bash only", token)
+		}
+		return permissionRule{Tool: name, Pattern: pattern}, nil
 	default:
 		return permissionRule{}, fmt.Errorf("unknown tool %q in rule %q", name, token)
 	}

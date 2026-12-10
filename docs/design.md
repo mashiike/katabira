@@ -46,7 +46,7 @@ project/
 
 Skill の `allowed-tools` が使用可能なツールを指定する。`WebSearch` と `WebFetch` は共通のツール名で公開し、実際の処理は選択したプロバイダに委ねる。Ollama の WebSearch は未対応エラーとし、WebFetch は Katabira 側で処理する。
 
-MCP サーバー設定には `.mcp.json` を使う構想で、プロジェクトルートと Skill ディレクトリに置ける。両方がある場合は Skill 側を優先する。設定の読み込みと統合規則の詳細は未実装・未確定である。
+MCP サーバー設定には `.mcp.json` を使い、プロジェクトルート、`nodes/` 以下の祖先ディレクトリ、Skill ディレクトリに置ける。同名サーバーは Skill に近い定義が全体を置き換え、別名の定義は継承する。Skill の `allowed-tools` が `MCP(server:tool)` または `MCP(server:*)` で許可したサーバーだけを実行時に接続する。stdio と Streamable HTTP に対応し、tools を使う。resources と prompts は未対応である。設定の文字列値には `env()` と `aws_ssm()` を使え、SSM は AWS SDK の標準認証設定を使う。
 
 ## 実行結果
 

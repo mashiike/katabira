@@ -15,6 +15,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 )
@@ -103,6 +104,19 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 		}
 		tools = append(tools, readTool)
 	}
+	mcpTools, err := newMCPGroup(ctx, n, tools)
+	if err != nil {
+		return nodeResult{Status: "failed", Remarks: err.Error()}
+	}
+	var toolsets []tool.Toolset
+	if mcpTools != nil {
+		defer func() {
+			if err := mcpTools.Close(); err != nil {
+				slog.Warn("cannot close MCP toolset", "error", mcpTools.redact(err.Error()))
+			}
+		}()
+		toolsets = append(toolsets, mcpTools)
+	}
 	instruction := rendered + "\n\nYou are executing one node of a workflow. " +
 		"Use ReadNodeResult for each referenced upstream node. " +
 		"Your final response must be ONLY a JSON object with keys status, output, and optional remarks. " +
@@ -118,6 +132,7 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 		Model:       model,
 		Instruction: instruction,
 		Tools:       tools,
+		Toolsets:    toolsets,
 	})
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
@@ -139,7 +154,14 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: err.Error()}
 	}
-	result := runAgent(ctx, r, created.Session.ID(), input, trace, nodeDir, n.Schema)
+	var traceWriter io.Writer = trace
+	if mcpTools != nil {
+		traceWriter = mcpTraceWriter{writer: trace, group: mcpTools}
+	}
+	result := runAgent(ctx, r, created.Session.ID(), input, traceWriter, nodeDir, n.Schema)
+	if mcpTools != nil {
+		result.Remarks = mcpTools.redact(result.Remarks)
+	}
 	if err := trace.Close(); err != nil && result.Status != "failed" {
 		return nodeResult{Status: "failed", Remarks: "trace: " + err.Error()}
 	}

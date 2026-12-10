@@ -339,7 +339,7 @@ SIGINT or SIGTERM cancels the run: no further node starts, and a node that faile
 
 ## Tool permissions
 
-`allowed-tools` grants a Skill node its tools: `Read`, `Glob`, `Grep`, `Write` (also granted by `Edit(...)`), `Bash`, `ReadNodeResult`, `WebSearch`, and `WebFetch`. Rules use the Claude Code syntax:
+`allowed-tools` grants a Skill node its tools: `Read`, `Glob`, `Grep`, `Write` (also granted by `Edit(...)`), `Bash`, `ReadNodeResult`, `WebSearch`, `WebFetch`, and MCP tools. Rules use the Claude Code syntax:
 
 ```yaml
 allowed-tools: Read Grep Edit(reports/**) Bash(git status) Bash(jq:*) WebSearch
@@ -352,6 +352,29 @@ allowed-tools: Read Grep Edit(reports/**) Bash(git status) Bash(jq:*) WebSearch
 - Bash rules are not a security boundary around files: other commands (`grep -r .`, `tar`, scripts) can still read denied files, and GNU sed's `e` command runs any command. Commands such as `cp` can also replace a shell node, which katabira later runs with its full environment, or a plugin executable, which receives the plugin's `profiles.yml` entry. Give Skills that read untrusted input narrow `Bash(...)` rules, or none.
 - The Bash tool sees only `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, and the variables listed in `bash-envs`.
 - `WebFetch` refuses private, loopback, link-local, and carrier-grade NAT addresses.
+
+### MCP servers
+
+Put `.mcp.json` at the project root, in a directory under `nodes/`, or beside a Skill's `SKILL.md`. A Skill inherits definitions from each ancestor directory; a closer definition of the same server name replaces the whole definition. Different server names accumulate. Shell nodes do not use MCP.
+
+```json
+{
+  "mcpServers": {
+    "slack": {
+      "command": "./bin/slack-mcp",
+      "env": {
+        "SLACK_BOT_TOKEN": "{{ aws_ssm('/katabira/slack-bot-token') }}"
+      }
+    }
+  }
+}
+```
+
+A stdio server uses `command`, optional `args`, and optional `env`. A command containing a relative path is resolved from the directory holding its definition. A Streamable HTTP server uses `"type": "http"`, `url`, and optional `headers`; its URL must use HTTPS or loopback HTTP. `"type": "stdio"` is optional for command servers. Unknown fields and mixed transport fields are errors.
+
+Grant tools in the Skill's `allowed-tools`, for example `MCP(slack:slack_post_message)` or `MCP(slack:*)`. Without an MCP allow rule, the server is not started and its settings are not rendered. A named tool that the server does not provide is an error when the Skill runs. MCP tool names must not conflict with built-in tools or tools from other servers. MCP tools run with the MCP server's own permissions; katabira's file and Bash deny rules do not constrain what that server can do.
+
+String values in `command`, `args`, `url`, `env`, and `headers` may use `env('NAME')` and `aws_ssm('PARAMETER_NAME')`. katabira parses the JSON first, then renders these strings. `aws_ssm` calls AWS Systems Manager Parameter Store with decryption using the AWS SDK's default credentials and region, such as `AWS_PROFILE` locally or the workload identity in a deployed environment. The identity needs `ssm:GetParameter` and, for a customer-managed KMS key, `kms:Decrypt`. A missing value or permission fails the Skill. Resolved values are not written to run records or logged by katabira. Secrets placed in `args` or `url` may still be visible to the operating system or remote server logs.
 
 ## Webhooks
 
@@ -500,7 +523,7 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 - Nodes run one at a time; independent branches do not run in parallel yet.
 - A run whose process is killed (SIGKILL, a Lambda timeout) keeps `run.json` at `accepted`.
 - There is no HTTP API for run status; read `run.json`.
-- MCP servers are not supported yet.
+- MCP resources and prompts are not supported yet; only MCP tools are exposed to Skill nodes.
 - `katabira deps` installs plugins only from GitHub Releases on github.com, by exact version, for Linux, macOS, and FreeBSD.
 - A plugin built with `pkg/katabiraplugin` exits when katabira is killed with SIGKILL. A plugin written another way keeps running after that unless it watches for its parent itself.
 
