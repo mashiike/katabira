@@ -182,13 +182,29 @@ profiles:
 
 | Provider (aliases) | Auth | WebSearch | WebFetch |
 |---|---|---|---|
-| `gemini` (`google`) | `api_key` | yes | yes |
+| `gemini` (`google`) | `api_key` (Gemini API), `adc` (Vertex AI) | yes | yes |
 | `anthropic` (`claude`) | `api_key`, or `wif` (workload identity federation from AWS STS, GitHub Actions, or gcloud) | yes | yes |
 | `openai` | `api_key` | yes | yes |
 | `ollama` | `none` with `base_url` | no | katabira's own fetcher |
 | `bedrock` | `aws` (the default AWS credential chain) | yes | katabira's own fetcher |
 
 Profile values may use `env()` only. When the project has no `profiles.yml` and no profile is named by `--profiles`, `--profile`, or `katabira.yml`, a built-in profile configures every provider with the same settings `katabira init` writes, reading API keys from `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY`. Only the providers used by the selected Skill nodes are built, before any node runs, so a bad credential stops the run early.
+
+To use Gemini through Vertex AI, configure its provider entry in `profiles.yml`:
+
+```yaml
+profiles:
+  main:
+    providers:
+      gemini:
+        backend: vertex_ai
+        project: my-project
+        location: global
+        auth:
+          type: adc
+```
+
+Vertex AI uses Application Default Credentials (ADC), including the service account attached to Cloud Run. For local development, use `gcloud auth application-default login` or service account impersonation with `gcloud auth application-default login --impersonate-service-account SERVICE_ACCOUNT_EMAIL`. Give that identity access to Vertex AI. The model, WebSearch, and WebFetch all use the configured backend; Google Search grounding and URL context must be supported by the selected model and location. Existing Gemini API key entries need no changes. `backend: gemini_api` may be set explicitly, but is the default.
 
 ## Plugins
 
