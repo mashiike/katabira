@@ -26,15 +26,50 @@ var (
 )
 
 type geminiSettings struct {
-	Auth struct {
+	Backend  string `yaml:"backend"`
+	Project  string `yaml:"project"`
+	Location string `yaml:"location"`
+	Auth     struct {
 		Type   string `yaml:"type"`
 		APIKey string `yaml:"api_key"`
 	} `yaml:"auth"`
 }
 
 type geminiProvider struct {
-	apiKey string
+	config genai.ClientConfig
 	client *genai.Client
+}
+
+func (s geminiSettings) clientConfig() (genai.ClientConfig, error) {
+	switch s.Backend {
+	case "", "gemini_api":
+		if s.Auth.Type != "api_key" {
+			return genai.ClientConfig{}, fmt.Errorf("provider gemini with Gemini API requires auth.type: api_key")
+		}
+		if s.Auth.APIKey == "" {
+			return genai.ClientConfig{}, fmt.Errorf("provider gemini requires auth.api_key")
+		}
+		if s.Project != "" || s.Location != "" {
+			return genai.ClientConfig{}, fmt.Errorf("provider gemini project and location require backend: vertex_ai")
+		}
+		return genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: s.Auth.APIKey}, nil
+	case "vertex_ai":
+		if s.Auth.Type != "adc" {
+			return genai.ClientConfig{}, fmt.Errorf("provider gemini with Vertex AI requires auth.type: adc")
+		}
+		if s.Auth.APIKey != "" {
+			return genai.ClientConfig{}, fmt.Errorf("provider gemini with auth.type: adc does not use auth.api_key")
+		}
+		if s.Project == "" {
+			return genai.ClientConfig{}, fmt.Errorf("provider gemini with Vertex AI requires project")
+		}
+		if s.Location == "" {
+			return genai.ClientConfig{}, fmt.Errorf("provider gemini with Vertex AI requires location")
+		}
+		return genai.ClientConfig{Backend: genai.BackendVertexAI, Project: s.Project, Location: s.Location}, nil
+	default:
+		return genai.ClientConfig{}, fmt.Errorf("provider gemini unsupported backend %q", s.Backend)
+	}
 }
 
 func newGeminiProvider(ctx context.Context, settings renderedSettings) (provider, error) {
@@ -42,22 +77,20 @@ func newGeminiProvider(ctx context.Context, settings renderedSettings) (provider
 	if err := settings.Decode(&s); err != nil {
 		return nil, err
 	}
-	if s.Auth.Type != "api_key" {
-		return nil, fmt.Errorf("provider gemini requires auth.type: api_key")
-	}
-	if s.Auth.APIKey == "" {
-		return nil, fmt.Errorf("provider gemini requires auth.api_key")
-	}
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{APIKey: s.Auth.APIKey})
+	config, err := s.clientConfig()
 	if err != nil {
 		return nil, err
 	}
-	return &geminiProvider{apiKey: s.Auth.APIKey, client: client}, nil
+	client, err := genai.NewClient(ctx, &config)
+	if err != nil {
+		return nil, err
+	}
+	return &geminiProvider{config: client.ClientConfig(), client: client}, nil
 }
 
-// Model returns a Gemini model that uses the API key.
+// Model returns a Gemini model using the same backend as the web tools.
 func (p *geminiProvider) Model(ctx context.Context, name string) (model.LLM, error) {
-	return gemini.NewModel(ctx, name, &genai.ClientConfig{APIKey: p.apiKey})
+	return gemini.NewModel(ctx, name, &p.config)
 }
 
 // WebSearch asks modelName to answer with Google Search grounding and returns
