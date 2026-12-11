@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.2](https://github.com/mashiike/katabira/compare/v0.0.1...v0.0.2) - 2026-12-11
+
+- Support Vertex AI with ADC in the Gemini provider by @mashiike in https://github.com/mashiike/katabira/pull/13
+- Add gcp_secret for MCP settings and shell nodes by @mashiike in https://github.com/mashiike/katabira/pull/15
+
 ## [v0.0.1](https://github.com/mashiike/katabira/commits/v0.0.1) - 2026-12-11
 
 - build(deps): Bump actions/setup-go from 6.5.0 to 7.1.0 by @dependabot[bot] in https://github.com/mashiike/katabira/pull/5
