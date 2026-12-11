@@ -277,6 +277,7 @@ func prepareNodesForSelection(nodes, known map[string]*node, runDir, inputSchema
 			return nil
 		}
 		_, err := renderNodeTemplate(n.Source, nodeTemplateVars{
+			Kind:         n.Kind,
 			Placeholders: true,
 			RunID:        runIDFromDir(runDir),
 			Selected: func(id string) (bool, error) {
@@ -912,7 +913,9 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 		}
 		return nil
 	}
+	secrets := &gcpSecretResolver{}
 	rendered, err := renderNodeTemplate(n.Source, nodeTemplateVars{
+		Kind:    n.Kind,
 		Execute: true,
 		RunID:   runIDFromDir(runDir),
 		Selected: func(id string) (bool, error) {
@@ -933,7 +936,8 @@ func executeNode(ctx context.Context, project, runDir, nodeDir string, n *node, 
 			}
 			return decodeOutputValue(nodes[id].Schema, results[id].Output)
 		},
-		Input: request.value,
+		Input:     request.value,
+		GCPSecret: func(name string) (string, error) { return secrets.get(ctx, name) },
 	})
 	if err != nil {
 		return nodeResult{Status: "failed", Remarks: "render: " + err.Error()}

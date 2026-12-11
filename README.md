@@ -296,6 +296,7 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 | `input()` | The run's request: an object with every field of the endpoint's `input` schema; without a schema, the JSON value of a request sent as `application/json` (or another `+json` type), and the text of any other request. `katabira run` reads standard input as text unless `--input json` is given. |
 | `selected('id')` | Whether `id` is selected in this run, so a shared node can `ref()` or `output()` only the selected branches. |
 | `env('NAME', 'default')` | An environment variable. |
+| `gcp_secret('projects/PROJECT/secrets/SECRET/versions/VERSION')` | Secret Manager value, available only in shell nodes. Regional secret versions may include `locations/LOCATION` after the project. |
 | `execute` | `false` while dependencies are collected, `true` when the node runs. |
 | `run_id` | The run ID. |
 | `shell_quote` | A filter that quotes a value for `/bin/sh`. |
@@ -333,7 +334,15 @@ channel=$(printf '%s' {{ input() | tojson | shell_quote }} | jq -er '.channel')
 jq -n --arg channel "$channel" '{status:"success", output:{channel:$channel}}' > "$KATABIRA_RESULT_FILE"
 ```
 
-Quote every `ref()`, `output()`, `input()`, and `env()` value with `shell_quote`; the request comes from outside, and upstream output may come from an LLM that read untrusted input. `output()` and `input()` put the value itself into the script, so a missing quote lets that value run as commands. Pass them through `tojson` first, with or without a schema, since the value may be an object: `{{ output('criteria') | tojson | shell_quote }}`, `{{ input() | tojson | shell_quote }}`. Without `tojson`, an object is printed in a Python-like form that is not JSON.
+A shell node can read a Secret Manager version with `gcp_secret()`, using Application Default Credentials. The identity needs `secretmanager.versions.access` on that secret. Quote the value for the shell:
+
+```sh
+token={{ gcp_secret('projects/my-project/secrets/slack-token/versions/latest') | shell_quote }}
+```
+
+The secret is fetched when the node runs, not while katabira prepares the graph. The rendered shell script contains the value and is saved under the run directory as `rendered.sh` with mode `0600`; protect and clean run artifacts accordingly. `gcp_secret()` is unavailable in Skill node bodies.
+
+Quote every `ref()`, `output()`, `input()`, `env()`, and `gcp_secret()` value with `shell_quote`; the request comes from outside, and upstream output may come from an LLM that read untrusted input. `output()` and `input()` put the value itself into the script, so a missing quote lets that value run as commands. Pass them through `tojson` first, with or without a schema, since the value may be an object: `{{ output('criteria') | tojson | shell_quote }}`, `{{ input() | tojson | shell_quote }}`. Without `tojson`, an object is printed in a Python-like form that is not JSON.
 
 ### Skill nodes
 
@@ -390,7 +399,7 @@ A stdio server uses `command`, optional `args`, and optional `env`. A command co
 
 Grant tools in the Skill's `allowed-tools`, for example `MCP(slack:slack_post_message)` or `MCP(slack:*)`. Without an MCP allow rule, the server is not started and its settings are not rendered. A named tool that the server does not provide is an error when the Skill runs. MCP tool names must not conflict with built-in tools or tools from other servers. MCP tools run with the MCP server's own permissions; katabira's file and Bash deny rules do not constrain what that server can do.
 
-String values in `command`, `args`, `url`, `env`, and `headers` may use `env('NAME')` and `aws_ssm('PARAMETER_NAME')`. katabira parses the JSON first, then renders these strings. `aws_ssm` calls AWS Systems Manager Parameter Store with decryption using the AWS SDK's default credentials and region, such as `AWS_PROFILE` locally or the workload identity in a deployed environment. The identity needs `ssm:GetParameter` and, for a customer-managed KMS key, `kms:Decrypt`. A missing value or permission fails the Skill. Resolved values are not written to run records or logged by katabira. Secrets placed in `args` or `url` may still be visible to the operating system or remote server logs.
+String values in `command`, `args`, `url`, `env`, and `headers` may use `env('NAME')`, `aws_ssm('PARAMETER_NAME')`, and `gcp_secret('projects/PROJECT/secrets/SECRET/versions/VERSION')`. katabira parses the JSON first, then renders these strings. `aws_ssm` calls AWS Systems Manager Parameter Store with decryption using the AWS SDK's default credentials and region, such as `AWS_PROFILE` locally or the workload identity in a deployed environment. The identity needs `ssm:GetParameter` and, for a customer-managed KMS key, `kms:Decrypt`. `gcp_secret` calls Google Cloud Secret Manager with ADC, including a Cloud Run service account, and requires `secretmanager.versions.access`. A missing value or permission fails the Skill. Resolved MCP values are not written to run records or logged by katabira. Secrets placed in `args` or `url` may still be visible to the operating system or remote server logs.
 
 ## Webhooks
 

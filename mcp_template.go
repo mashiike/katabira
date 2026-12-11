@@ -21,8 +21,20 @@ type ssmParameterGetter interface {
 type mcpStringResolver struct {
 	ctx     context.Context
 	getter  ssmParameterGetter
+	gcp     *gcpSecretResolver
 	cache   map[string]string
 	secrets []string
+}
+
+func (r *mcpStringResolver) gcpSecret(name string) (string, error) {
+	if r.gcp == nil {
+		r.gcp = &gcpSecretResolver{}
+	}
+	value, err := r.gcp.get(r.ctx, name)
+	if err == nil {
+		r.secrets = append(r.secrets, value)
+	}
+	return value, err
 }
 
 func (r *mcpStringResolver) awsSSM(name string) (string, error) {
@@ -72,8 +84,9 @@ func (r *mcpStringResolver) render(source string) (string, error) {
 		return value, err
 	}
 	return calls.check(renderTemplate(source, map[string]any{
-		"env":     env,
-		"aws_ssm": calls.record(r.awsSSM),
+		"env":        env,
+		"aws_ssm":    calls.record(r.awsSSM),
+		"gcp_secret": calls.record(r.gcpSecret),
 	}, false))
 }
 

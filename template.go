@@ -26,6 +26,7 @@ var templateGlobalFunctions = []string{"range", "dict", "namespace", "cycler", "
 // Ref returns where an upstream result is stored; Output returns its output
 // value; Input returns the run's input value.
 type nodeTemplateVars struct {
+	Kind         string
 	Execute      bool
 	Placeholders bool
 	RunID        string
@@ -33,6 +34,7 @@ type nodeTemplateVars struct {
 	Output       func(id string) (any, error)
 	Input        func() (any, error)
 	Selected     func(id string) (bool, error)
+	GCPSecret    func(name string) (string, error)
 }
 
 // renderNodeTemplate renders a node body with env, ref, output, input,
@@ -57,7 +59,7 @@ func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 	if selected == nil {
 		selected = func(string) (bool, error) { return false, nil }
 	}
-	return calls.check(renderTemplate(source, map[string]any{
+	data := map[string]any{
 		"env":      calls.recordEnv(),
 		"ref":      calls.record(ref),
 		"output":   calls.recordOutput(output),
@@ -65,7 +67,17 @@ func renderNodeTemplate(source string, vars nodeTemplateVars) (string, error) {
 		"selected": calls.recordSelected(selected),
 		"execute":  vars.Execute,
 		"run_id":   vars.RunID,
-	}, vars.Placeholders))
+	}
+	if vars.Kind == "shell" {
+		secret := vars.GCPSecret
+		if !vars.Execute || vars.Placeholders {
+			secret = func(string) (string, error) { return "", nil }
+		} else if secret == nil {
+			secret = func(string) (string, error) { return "", fmt.Errorf("gcp_secret is not available") }
+		}
+		data["gcp_secret"] = calls.record(secret)
+	}
+	return calls.check(renderTemplate(source, data, vars.Placeholders))
 }
 
 // endpointResponseTemplateVars are the values an endpoint's response.body

@@ -222,6 +222,7 @@ func validateExecutableRefs(plan *preparedProject) error {
 	for _, id := range plan.order {
 		n := plan.nodes[id]
 		_, err := renderNodeTemplate(n.Source, nodeTemplateVars{
+			Kind:         n.Kind,
 			Execute:      true,
 			Placeholders: true,
 			RunID:        "startup",
