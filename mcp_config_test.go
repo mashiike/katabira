@@ -97,6 +97,27 @@ func TestMCPStringResolutionDoesNotMutateDefinition(t *testing.T) {
 	}
 }
 
+func TestMCPStringResolutionUsesGCPSecretAndRedactsIt(t *testing.T) {
+	getter := &fakeGCPSecretGetter{}
+	resolver := &mcpStringResolver{ctx: t.Context(), gcp: &gcpSecretResolver{getter: getter}}
+	name := "projects/p/secrets/token/versions/latest"
+	source := mcpServer{Command: "server", Env: map[string]string{"TOKEN": "{{ gcp_secret('" + name + "') }}"}, Headers: map[string]string{"Authorization": "Bearer {{ gcp_secret('" + name + "') }}"}}
+	got, err := resolver.server(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "value for " + name
+	if got.Env["TOKEN"] != want || got.Headers["Authorization"] != "Bearer "+want || getter.calls != 1 {
+		t.Fatalf("resolved = %+v, calls = %d", got, getter.calls)
+	}
+	if strings.Contains(resolver.redact("failed: "+want), want) {
+		t.Fatal("resolved secret was not redacted")
+	}
+	if source.Env["TOKEN"] == want {
+		t.Fatal("MCP definition was mutated")
+	}
+}
+
 func TestMCPPermissionSyntax(t *testing.T) {
 	for _, token := range []string{"MCP(slack:send)", "MCP(slack:*)"} {
 		if _, err := parseRule(token, false); err != nil {
