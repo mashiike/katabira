@@ -3,6 +3,7 @@ package katabira
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -78,7 +79,7 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, nil, &work)
+	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -214,7 +215,7 @@ func TestWebhookAuthenticatesBeforeStartingRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, nil, &work)
+	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
 	request := func(method, path, authorization string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader("hello"))
@@ -256,6 +257,67 @@ func TestWebhookAuthenticatesBeforeStartingRuns(t *testing.T) {
 	}
 }
 
+func TestWebhookUsesInjectedSubmitterForAsyncRuns(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nserve: {max-concurrent-runs: 1}\nendpoints:\n  - path: /async\n    auth: {type: none}\n  - path: /sync\n    auth: {type: none}\n    invocation: sync\n",
+		"nodes/a.sh":   `printf '{"status":"success","output":"a"}' > "$KATABIRA_RESULT_FILE"`,
+	})
+	server, err := prepareServer(t.Context(), project, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.close)
+	var jobs []acceptedRun
+	var work sync.WaitGroup
+	handler := newWebhookHandler(t.Context(), server, &work, func(_ context.Context, job acceptedRun, release func()) error {
+		jobs = append(jobs, job)
+		if len(jobs) == 1 {
+			return errors.New("submit failed")
+		}
+		release()
+		if len(jobs) == 2 {
+			return errors.New("submit failed after releasing slot")
+		}
+		return nil
+	})
+	post := func(path string) int {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"request":"hello"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Code
+	}
+	if got := post("/async"); got != http.StatusInternalServerError {
+		t.Fatalf("failed submission: got %d, want 500", got)
+	}
+	done := make(chan int, 1)
+	go func() { done <- post("/async") }()
+	select {
+	case got := <-done:
+		if got != http.StatusInternalServerError {
+			t.Fatalf("failed submission after release: got %d, want 500", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler blocked after submitter released the slot and returned an error")
+	}
+	if got := post("/async"); got != http.StatusAccepted {
+		t.Fatalf("submission after failure: got %d, want 202", got)
+	}
+	if got := post("/sync"); got != http.StatusOK {
+		t.Fatalf("sync request: got %d, want 200", got)
+	}
+	if len(jobs) != 3 {
+		t.Fatalf("submitted %d jobs, want 3", len(jobs))
+	}
+	job := jobs[2]
+	if job.id == "" || job.endpoint != "/async" || job.mediaType != "application/json" || string(job.body) != `{"request":"hello"}` {
+		t.Fatalf("unexpected submitted job: %+v", job)
+	}
+	if _, err := os.Stat(filepath.Join(runDirectory(project, job.id), "selection.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accepted job ran before the submitter started it: stat error = %v", err)
+	}
+}
+
 func TestServeLimitsConcurrentRuns(t *testing.T) {
 	release := filepath.Join(t.TempDir(), "release")
 	t.Setenv("KATABIRA_TEST_RELEASE", release)
@@ -271,7 +333,7 @@ func TestServeLimitsConcurrentRuns(t *testing.T) {
 		t.Fatalf("max concurrent runs = %d", server.maxConcurrentRuns)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, nil, &work)
+	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
 	t.Cleanup(func() {
 		if err := os.WriteFile(release, nil, 0600); err != nil {
 			t.Error(err)
@@ -456,7 +518,7 @@ func TestServeCancelsRunsOnShutdown(t *testing.T) {
 	serverCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var work sync.WaitGroup
-	handler := newWebhookHandler(serverCtx, server, nil, &work)
+	handler := newWebhookHandler(serverCtx, server, &work, inMemorySubmitter(serverCtx, server, &work))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
 	if w.Code != http.StatusAccepted {
@@ -528,7 +590,7 @@ func TestServeRecordsPanickingRunAsFailed(t *testing.T) {
 	broken.order = []string{"missing-node"}
 	server.endpoints[0].plan = &broken
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, nil, &work)
+	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
 	if w.Code != http.StatusAccepted {
@@ -584,7 +646,7 @@ func TestSyncEndpointResponds(t *testing.T) {
 	serverCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var work sync.WaitGroup
-	handler := newWebhookHandler(serverCtx, server, nil, &work)
+	handler := newWebhookHandler(serverCtx, server, &work, inMemorySubmitter(serverCtx, server, &work))
 	request := func(path string) *httptest.ResponseRecorder {
 		t.Helper()
 		w := httptest.NewRecorder()

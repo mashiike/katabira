@@ -645,37 +645,40 @@ func prepareProject(ctx context.Context, project, profilesPath, profileName, tag
 }
 
 func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, mediaType string, stdout io.Writer, resumeID, runID string) error {
-	_, err := executePreparedProject(ctx, plan, input, mediaType, stdout, resumeID, runID, false)
+	var body []byte
+	if resumeID == "" {
+		var err error
+		body, err = io.ReadAll(input)
+		if err != nil {
+			return err
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			return fmt.Errorf("stdin is empty")
+		}
+		if isJSONMediaType(mediaType) && !json.Valid(body) {
+			return fmt.Errorf("input is labeled %s but is not valid JSON", mediaType)
+		}
+		runDir := runDirectory(plan.project, runID)
+		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
+			return err
+		}
+	}
+	_, err := executePreparedProject(ctx, plan, body, mediaType, stdout, resumeID, runID, plan.tag != "")
 	return err
 }
 
-// executePreparedProject runs plan once. mediaType is the media type of input
-// for a new run, in lower case without parameters; a resumed run reads it from
-// selection.json instead.
-func executePreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, mediaType string, stdout io.Writer, resumeID, runID string, allowEmpty bool) (map[string]nodeResult, error) {
+// executePreparedProject runs plan once. For a new run the caller supplies
+// validated input and has already saved input.txt. A resumed run reads its
+// input and media type from the saved run instead.
+func executePreparedProject(ctx context.Context, plan *preparedProject, body []byte, mediaType string, stdout io.Writer, resumeID, runID string, strictRefs bool) (map[string]nodeResult, error) {
 	project, cfg, profile, nodes, order := plan.project, plan.cfg, plan.profile, plan.nodes, plan.order
 	ctx = withSelectedProfile(ctx, profile)
 	selectedProfilePath := profile.Path
 	runDir := runDirectory(project, runID)
-	var body []byte
-	var err error
 	if resumeID == "" {
-		body, err = io.ReadAll(input)
-		if err != nil {
-			return nil, err
-		}
-		if !allowEmpty && len(bytes.TrimSpace(body)) == 0 {
-			return nil, fmt.Errorf("stdin is empty")
-		}
-		if isJSONMediaType(mediaType) && !json.Valid(body) {
-			return nil, fmt.Errorf("input is labeled %s but is not valid JSON", mediaType)
-		}
-		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
-			return nil, err
-		}
 		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order, InputMediaType: mediaType, Endpoint: plan.endpoint}); err != nil {
 			return nil, err
 		}
@@ -792,7 +795,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 			if err != nil {
 				return nil, err
 			}
-			result = executeNode(nodeCtx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
+			result = executeNode(nodeCtx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, strictRefs)
 			after, err := protectedDigest(project, runDir, written, selectedProfilePath)
 			if err != nil {
 				return nil, err
@@ -801,7 +804,7 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, input io
 				result = nodeResult{Status: "failed", Remarks: "node changed protected files: " + strings.Join(changedProtected, ", ")}
 			}
 		} else if !blocked {
-			result = executeNode(nodeCtx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, plan.tag != "" || allowEmpty)
+			result = executeNode(nodeCtx, project, runDir, nodeDir, n, nodes, plan.known, results, cfg, request, strictRefs)
 		}
 		if result.Status == "failed" && !blocked {
 			result = stoppedNodeResult(ctx, nodeCtx, result)
