@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"cloud.google.com/go/compute/metadata"
 	"google.golang.org/api/cloudtasks/v2"
 	"gopkg.in/yaml.v3"
 )
@@ -47,7 +48,22 @@ const cloudTasksMaxMessageBytes = cloudTasksMaxTaskBytes - 16<<10
 // cloudTasksCreateTimeout bounds one call that adds a task to the queue.
 const cloudTasksCreateTimeout = 30 * time.Second
 
-var errRunTooLargeForCloudTasks = errors.New("request is too large to send through Cloud Tasks")
+// cloudRunDeliveryPath is where a serve on Cloud Run without async.url
+// receives deliveries.
+const cloudRunDeliveryPath = "/_katabira/tasks"
+
+var (
+	errRunTooLargeForCloudTasks = errors.New("request is too large to send through Cloud Tasks")
+	errInvalidDeliveryHost      = errors.New("request Host cannot address Cloud Tasks deliveries")
+)
+
+// deliveryHostPattern matches a lower-case DNS name, checked on the host
+// built from the metadata server's answers.
+var deliveryHostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+
+// maxCloudRunHostLabel is the longest first label of a deterministic Cloud
+// Run URL; a service whose name and project number do not fit has none.
+const maxCloudRunHostLabel = 63
 
 // runIDPattern matches the run IDs newRunID makes. A delivered run ID becomes
 // a directory name, so nothing else is accepted.
@@ -75,20 +91,33 @@ func (g googleCloudTasksCreator) createTask(ctx context.Context, queueName strin
 	return err
 }
 
+// deliveryAuthenticator verifies that a delivery carries an ID token issued
+// for audience.
+type deliveryAuthenticator interface {
+	authenticateFor(r *http.Request, audience string) error
+	Challenge() string
+}
+
 // cloudTasksRunDelivery runs async runs through Cloud Tasks: submit adds a
 // task for each accepted run to queueName, and Cloud Tasks POSTs it back to
 // this serve at deliveryPath, where serveDelivery executes the run.
-// Deliveries must carry a Google ID token for audience issued to
-// serviceAccount. It is built from the profile's async section when serve
-// starts; connect creates the API client before requests arrive.
+// Deliveries must carry a Google ID token issued to serviceAccount. On Cloud
+// Run without async.url, url is empty, cloudRunService is the service's name,
+// and connect sets cloudRunHost to its deterministic run.app host; each task
+// is then sent to the Host of the webhook request that accepted its run when
+// it is that host (see deliveryTarget). It is built from the profile's async
+// section when serve starts; connect creates the API client before requests
+// arrive.
 type cloudTasksRunDelivery struct {
-	queueName      string
-	url            string
-	deliveryPath   string
-	audience       string
-	serviceAccount string
-	authenticator  endpointAuthenticator
-	creator        cloudTasksTaskCreator
+	queueName       string
+	url             string
+	cloudRunService string
+	cloudRunHost    string
+	deliveryPath    string
+	audience        string
+	serviceAccount  string
+	authenticator   deliveryAuthenticator
+	creator         cloudTasksTaskCreator
 
 	mu        sync.Mutex
 	executing map[string]bool
@@ -133,7 +162,7 @@ func prepareCloudTasksRunDelivery(section *yaml.Node, endpointPaths []string, ru
 		}
 		return nil, nil
 	case asyncTypeCloudTasks:
-		d, err := newCloudTasksRunDelivery(settings, endpointPaths)
+		d, err := newCloudTasksRunDelivery(settings, endpointPaths, os.Getenv("K_SERVICE"))
 		if err != nil {
 			return nil, fmt.Errorf("async type %s: %w", asyncTypeCloudTasks, err)
 		}
@@ -145,7 +174,16 @@ func prepareCloudTasksRunDelivery(section *yaml.Node, endpointPaths []string, ru
 	return nil, fmt.Errorf("async.type must be one of %s, %s", asyncTypeInMemory, asyncTypeCloudTasks)
 }
 
-func newCloudTasksRunDelivery(settings renderedSettings, endpointPaths []string) (*cloudTasksRunDelivery, error) {
+// newCloudTasksRunDelivery builds the delivery from the rendered settings.
+// url may be omitted only on Cloud Run, where cloudRunService is the
+// service's name (K_SERVICE), and a delivery URL is then made only from a
+// Host that is the service's deterministic run.app host: Cloud Run routes it
+// by Host and does not deliver a request for another host, while a load
+// balancer or another platform setting K_SERVICE may pass any Host,
+// including the host of a service with the same name in another project. A
+// client-supplied X-Forwarded-Host reaches the container unchanged, so it is
+// never read.
+func newCloudTasksRunDelivery(settings renderedSettings, endpointPaths []string, cloudRunService string) (*cloudTasksRunDelivery, error) {
 	var s cloudTasksSettings
 	if err := settings.Decode(&s); err != nil {
 		return nil, err
@@ -153,19 +191,28 @@ func newCloudTasksRunDelivery(settings renderedSettings, endpointPaths []string)
 	if !validCloudTasksQueueName(s.Queue) {
 		return nil, fmt.Errorf("queue must be a queue name (projects/PROJECT/locations/LOCATION/queues/QUEUE), got %q", s.Queue)
 	}
-	target, err := url.Parse(s.URL)
-	if err != nil {
-		return nil, fmt.Errorf("url: %w", err)
+	deliveryPath := cloudRunDeliveryPath
+	if s.URL == "" && cloudRunService == "" {
+		return nil, fmt.Errorf("url is required unless serve runs on Cloud Run (K_SERVICE is set)")
 	}
-	if target.Scheme != "https" || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" {
-		return nil, fmt.Errorf("url must be an https URL without user info, query, or fragment, got %q", s.URL)
-	}
-	deliveryPath := target.Path
-	if deliveryPath == "" {
-		deliveryPath = "/"
+	if s.URL != "" {
+		target, err := url.Parse(s.URL)
+		if err != nil {
+			return nil, fmt.Errorf("url: %w", err)
+		}
+		if target.Scheme != "https" || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" {
+			return nil, fmt.Errorf("url must be an https URL without user info, query, or fragment, got %q", s.URL)
+		}
+		deliveryPath = target.Path
+		if deliveryPath == "" {
+			deliveryPath = "/"
+		}
 	}
 	for _, path := range endpointPaths {
 		if path == deliveryPath {
+			if s.URL == "" {
+				return nil, fmt.Errorf("delivery path %s, used when url is omitted, is also an endpoint path; set url", deliveryPath)
+			}
 			return nil, fmt.Errorf("url path %s is also an endpoint path", deliveryPath)
 		}
 	}
@@ -177,8 +224,14 @@ func newCloudTasksRunDelivery(settings renderedSettings, endpointPaths []string)
 		audience = s.URL
 	}
 	return &cloudTasksRunDelivery{
-		queueName:      s.Queue,
-		url:            s.URL,
+		queueName: s.Queue,
+		url:       s.URL,
+		cloudRunService: func() string {
+			if s.URL == "" {
+				return cloudRunService
+			}
+			return ""
+		}(),
 		deliveryPath:   deliveryPath,
 		audience:       audience,
 		serviceAccount: s.ServiceAccount,
@@ -192,14 +245,68 @@ func validCloudTasksQueueName(name string) bool {
 	return len(parts) == 6 && parts[0] == "projects" && parts[1] != "" && parts[2] == "locations" && parts[3] != "" && parts[4] == "queues" && parts[5] != ""
 }
 
-// connect creates the Cloud Tasks API client with ADC.
+// connect creates the Cloud Tasks API client with ADC and, without url,
+// reads the service's run.app host from the metadata server.
 func (d *cloudTasksRunDelivery) connect(ctx context.Context) error {
 	service, err := cloudtasks.NewService(ctx)
 	if err != nil {
 		return fmt.Errorf("create Cloud Tasks client: %w", err)
 	}
 	d.creator = googleCloudTasksCreator{service: service}
+	if d.cloudRunService != "" {
+		host, err := resolveCloudRunHost(ctx, d.cloudRunService, metadata.GetWithContext)
+		if err != nil {
+			return fmt.Errorf("async url is omitted: %w", err)
+		}
+		d.cloudRunHost = host
+	}
 	return nil
+}
+
+// resolveCloudRunHost returns SERVICE-PROJECT_NUMBER.REGION.run.app, the
+// deterministic host of the Cloud Run service, from the metadata server
+// through get. Only this host is used because it pins the project: a hash
+// URL or a host of the same service name does not.
+func resolveCloudRunHost(ctx context.Context, service string, get func(ctx context.Context, suffix string) (string, error)) (string, error) {
+	projectNumber, err := get(ctx, "project/numeric-project-id")
+	if err != nil {
+		return "", fmt.Errorf("read the project number from the metadata server: %w", err)
+	}
+	region, err := get(ctx, "instance/region")
+	if err != nil {
+		return "", fmt.Errorf("read the region from the metadata server: %w", err)
+	}
+	region = region[strings.LastIndex(region, "/")+1:]
+	label := service + "-" + strings.TrimSpace(projectNumber)
+	if len(label) > maxCloudRunHostLabel {
+		return "", fmt.Errorf("service %s has no deterministic run.app URL (%s is over %d characters); set url", service, label, maxCloudRunHostLabel)
+	}
+	host := strings.ToLower(label + "." + region + ".run.app")
+	if !deliveryHostPattern.MatchString(host) {
+		return "", fmt.Errorf("metadata server gave %q, which does not make a host", host)
+	}
+	return host, nil
+}
+
+// deliveryTarget returns the URL a task is delivered to and the audience of
+// its ID token. Without a configured url the URL, and the audience unless
+// one is configured, are made from host, the Host of the webhook request on
+// submit and of the delivery itself on delivery, so they agree because Cloud
+// Tasks POSTs to that URL. host must then be the service's deterministic run.app
+// host, set by connect.
+func (d *cloudTasksRunDelivery) deliveryTarget(host string) (target, audience string, err error) {
+	target, audience = d.url, d.audience
+	if target == "" {
+		host = strings.ToLower(host)
+		if d.cloudRunHost == "" || host != d.cloudRunHost {
+			return "", "", fmt.Errorf("%w: %q", errInvalidDeliveryHost, host)
+		}
+		target = "https://" + host + d.deliveryPath
+	}
+	if audience == "" {
+		audience = target
+	}
+	return target, audience, nil
 }
 
 // executesOnSubmit is false: a run sent to Cloud Tasks executes when it is
@@ -207,8 +314,12 @@ func (d *cloudTasksRunDelivery) connect(ctx context.Context) error {
 func (d *cloudTasksRunDelivery) executesOnSubmit() bool { return false }
 
 // checkSubmittable returns an error wrapping errRunTooLargeForCloudTasks when
-// the task for job would exceed the Cloud Tasks size limit.
+// the task for job would exceed the Cloud Tasks size limit, and one wrapping
+// errInvalidDeliveryHost when no delivery URL can be made from its Host.
 func (d *cloudTasksRunDelivery) checkSubmittable(job acceptedRun) error {
+	if _, _, err := d.deliveryTarget(job.requestHost); err != nil {
+		return err
+	}
 	_, err := encodeCloudTasksRunMessage(job)
 	return err
 }
@@ -238,6 +349,10 @@ func encodeCloudTasksRunMessage(job acceptedRun) ([]byte, error) {
 // the webhook reported as failed, and is bounded by cloudTasksCreateTimeout.
 func (d *cloudTasksRunDelivery) submit(ctx context.Context, job acceptedRun, release func()) error {
 	release()
+	target, audience, err := d.deliveryTarget(job.requestHost)
+	if err != nil {
+		return err
+	}
 	message, err := encodeCloudTasksRunMessage(job)
 	if err != nil {
 		return err
@@ -246,10 +361,10 @@ func (d *cloudTasksRunDelivery) submit(ctx context.Context, job acceptedRun, rel
 		DispatchDeadline: strconv.Itoa(int(cloudTasksDispatchDeadline.Seconds())) + "s",
 		HttpRequest: &cloudtasks.HttpRequest{
 			HttpMethod: http.MethodPost,
-			Url:        d.url,
+			Url:        target,
 			Headers:    map[string]string{"Content-Type": "application/json"},
 			Body:       base64.StdEncoding.EncodeToString(message),
-			OidcToken:  &cloudtasks.OidcToken{ServiceAccountEmail: d.serviceAccount, Audience: d.audience},
+			OidcToken:  &cloudtasks.OidcToken{ServiceAccountEmail: d.serviceAccount, Audience: audience},
 		},
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cloudTasksCreateTimeout)
@@ -370,7 +485,13 @@ func (d *cloudTasksRunDelivery) serveDelivery(serverCtx context.Context, w http.
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if err := d.authenticator.Authenticate(r); err != nil {
+	_, audience, err := d.deliveryTarget(r.Host)
+	if err != nil {
+		slog.Warn("cloud tasks delivery rejected", "path", d.deliveryPath, "error", err)
+		http.Error(w, "invalid host", http.StatusBadRequest)
+		return
+	}
+	if err := d.authenticator.authenticateFor(r, audience); err != nil {
 		slog.Warn("cloud tasks delivery authentication failed", "path", d.deliveryPath, "error", err)
 		if errors.Is(err, errAuthUnavailable) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(oidcDiscoveryRetry.Seconds())))

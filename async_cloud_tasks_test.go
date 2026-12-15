@@ -68,7 +68,7 @@ func (c *recordingTaskCreator) lastMessage(t *testing.T) cloudTasksRunMessage {
 
 type stubAuthenticator struct{ err error }
 
-func (a stubAuthenticator) Authenticate(*http.Request) error { return a.err }
+func (a stubAuthenticator) authenticateFor(*http.Request, string) error { return a.err }
 
 func (stubAuthenticator) Challenge() string { return `Bearer realm="katabira"` }
 
@@ -86,6 +86,7 @@ const cloudTasksProfile = `profiles:
 func TestPrepareCloudTasksRunDelivery(t *testing.T) {
 	t.Setenv("KATABIRA_TEST_QUEUE", "projects/p/locations/l/queues/from-env")
 	t.Setenv("KATABIRA_TEST_ASYNC_TYPE", "in-memory")
+	t.Setenv("K_SERVICE", "")
 	const valid = "type: cloud-tasks\nqueue: projects/p/locations/l/queues/q\nservice-account: sa@p.iam.gserviceaccount.com\n"
 	tests := []struct {
 		name         string
@@ -128,7 +129,7 @@ func TestPrepareCloudTasksRunDelivery(t *testing.T) {
 			wantAudience: "https://svc.example.com",
 		},
 		{name: "queue 名が不正", section: "type: cloud-tasks\nqueue: q\nurl: https://svc.example.com/tasks\nservice-account: sa", wantErr: "queue must be a queue name"},
-		{name: "url がない", section: valid, wantErr: "url must be"},
+		{name: "Cloud Run の外では url を省略できない", section: valid, wantErr: "url is required unless serve runs on Cloud Run"},
 		{name: "http の url は ID トークンが平文になるので拒否", section: valid + "url: http://svc.example.com/tasks", wantErr: "url must be an https URL"},
 		{name: "url に user info", section: valid + "url: https://u:p@svc.example.com/tasks", wantErr: "url must be"},
 		{name: "url に query", section: valid + "url: https://svc.example.com/tasks?x=1", wantErr: "url must be"},
@@ -236,7 +237,12 @@ type cloudTasksServeFixture struct {
 
 func newCloudTasksServeFixture(t *testing.T, katabiraYML string, nodes map[string]string) *cloudTasksServeFixture {
 	t.Helper()
-	files := map[string]string{"katabira.yml": katabiraYML, "profiles.yml": cloudTasksProfile}
+	return newCloudTasksServeFixtureWithProfile(t, cloudTasksProfile, katabiraYML, nodes)
+}
+
+func newCloudTasksServeFixtureWithProfile(t *testing.T, profile, katabiraYML string, nodes map[string]string) *cloudTasksServeFixture {
+	t.Helper()
+	files := map[string]string{"katabira.yml": katabiraYML, "profiles.yml": profile}
 	for path, content := range nodes {
 		files[path] = content
 	}
@@ -752,4 +758,224 @@ func TestCloudTasksDelivery(t *testing.T) {
 			t.Fatalf("status after redelivery = %q", got)
 		}
 	})
+}
+
+func TestPrepareCloudTasksRunDeliveryOnCloudRun(t *testing.T) {
+	t.Setenv("K_SERVICE", "katabira")
+	const valid = "type: cloud-tasks\nqueue: projects/p/locations/l/queues/q\nservice-account: sa@p.iam.gserviceaccount.com\n"
+	for _, tt := range []struct {
+		name         string
+		section      string
+		wantURL      string
+		wantPath     string
+		wantAudience string
+		wantErr      string
+	}{
+		{name: "url を省略すると Host から作る", section: valid, wantPath: cloudRunDeliveryPath},
+		{name: "url を省略しても audience は明示できる", section: valid + "audience: katabira-tasks", wantPath: cloudRunDeliveryPath, wantAudience: "katabira-tasks"},
+		{name: "url を書けばそれを使う", section: valid + "url: https://svc.example.com/tasks", wantURL: "https://svc.example.com/tasks", wantPath: "/tasks", wantAudience: "https://svc.example.com/tasks"},
+		{name: "既定のパスも endpoint と衝突しない", section: valid, wantErr: "used when url is omitted, is also an endpoint path; set url"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var doc yaml.Node
+			if err := yaml.Unmarshal([]byte(tt.section), &doc); err != nil {
+				t.Fatal(err)
+			}
+			paths := []string{"/hook"}
+			if tt.wantErr != "" {
+				paths = append(paths, cloudRunDeliveryPath)
+			}
+			d, err := prepareCloudTasksRunDelivery(doc.Content[0], paths, 10*time.Minute)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.url != tt.wantURL || d.deliveryPath != tt.wantPath || d.audience != tt.wantAudience {
+				t.Fatalf("url %q path %q audience %q", d.url, d.deliveryPath, d.audience)
+			}
+		})
+	}
+}
+
+func TestCloudTasksDeliveryTarget(t *testing.T) {
+	const own = "katabira-123456.asia-northeast1.run.app"
+	derived := &cloudTasksRunDelivery{deliveryPath: cloudRunDeliveryPath, cloudRunService: "katabira", cloudRunHost: own}
+	fixedAudience := &cloudTasksRunDelivery{deliveryPath: cloudRunDeliveryPath, cloudRunService: "katabira", cloudRunHost: own, audience: "katabira-tasks"}
+	notConnected := &cloudTasksRunDelivery{deliveryPath: cloudRunDeliveryPath, cloudRunService: "katabira"}
+	configured := &cloudTasksRunDelivery{url: "https://svc.example.com/tasks", deliveryPath: "/tasks", audience: "https://svc.example.com/tasks"}
+	const deterministic = "https://" + own + "/_katabira/tasks"
+	for _, tt := range []struct {
+		name         string
+		delivery     *cloudTasksRunDelivery
+		host         string
+		wantURL      string
+		wantAudience string
+		wantErr      bool
+	}{
+		{name: "自分の決定的な run.app の Host", delivery: derived, host: own, wantURL: deterministic, wantAudience: deterministic},
+		{name: "大文字の Host は小文字にそろえる", delivery: derived, host: "Katabira-123456.Asia-Northeast1.RUN.APP", wantURL: deterministic, wantAudience: deterministic},
+		{name: "明示した audience はそのまま", delivery: fixedAudience, host: own, wantURL: deterministic, wantAudience: "katabira-tasks"},
+		{name: "url を書いたら Host は使わない", delivery: configured, host: "evil.example", wantURL: "https://svc.example.com/tasks", wantAudience: "https://svc.example.com/tasks"},
+		{name: "別プロジェクトの同名サービスは拒否", delivery: derived, host: "katabira-999999.asia-northeast1.run.app", wantErr: true},
+		{name: "別リージョンの同名サービスは拒否", delivery: derived, host: "katabira-123456.us-central1.run.app", wantErr: true},
+		{name: "ハッシュ形式の URL は拒否", delivery: derived, host: "katabira-lczieskn6q-an.a.run.app", wantErr: true},
+		{name: "名前が前方一致する別サービスは拒否", delivery: derived, host: "katabira-other-123456.asia-northeast1.run.app", wantErr: true},
+		{name: "カスタムドメインは拒否", delivery: derived, host: "katabira.example.com", wantErr: true},
+		{name: "タグ付き URL は拒否", delivery: derived, host: "tag---" + own, wantErr: true},
+		{name: "ポート付きは拒否", delivery: derived, host: own + ":443", wantErr: true},
+		{name: "末尾ドットは拒否", delivery: derived, host: own + ".", wantErr: true},
+		{name: "空の Host は拒否", delivery: derived, host: "", wantErr: true},
+		{name: "connect 前は拒否", delivery: notConnected, host: own, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gotURL, gotAudience, err := tt.delivery.deliveryTarget(tt.host)
+			if tt.wantErr {
+				if !errors.Is(err, errInvalidDeliveryHost) {
+					t.Fatalf("error = %v, want errInvalidDeliveryHost", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotURL != tt.wantURL || gotAudience != tt.wantAudience {
+				t.Fatalf("url %q audience %q", gotURL, gotAudience)
+			}
+		})
+	}
+}
+
+// audienceRecordingAuthenticator accepts every delivery and records the
+// audience it was asked to verify.
+type audienceRecordingAuthenticator struct {
+	mu        sync.Mutex
+	audiences []string
+}
+
+func (a *audienceRecordingAuthenticator) authenticateFor(_ *http.Request, audience string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.audiences = append(a.audiences, audience)
+	return nil
+}
+
+func (*audienceRecordingAuthenticator) Challenge() string { return `Bearer realm="katabira"` }
+
+func TestCloudTasksOnCloudRunDeliversToRequestHost(t *testing.T) {
+	t.Setenv("K_SERVICE", "katabira")
+	const profile = `profiles:
+  main:
+    providers:
+      ollama: {}
+    async:
+      type: cloud-tasks
+      queue: projects/p/locations/asia-northeast1/queues/katabira
+      service-account: tasks@p.iam.gserviceaccount.com
+`
+	f := newCloudTasksServeFixtureWithProfile(t, profile,
+		"config-version: v0\nname: test\nrun: {timeout: 10m}\nendpoints:\n  - path: /hook\n    auth: {type: none}\n",
+		map[string]string{"nodes/a.sh": "true\n"})
+	auth := &audienceRecordingAuthenticator{}
+	f.delivery.authenticator = auth
+	const host = "katabira-123456.asia-northeast1.run.app"
+	f.delivery.cloudRunHost = host
+	const want = "https://" + host + cloudRunDeliveryPath
+
+	r := httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("hi"))
+	r.Host = host
+	r.Header.Set("X-Forwarded-Host", "evil.example")
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("webhook: %d %s", w.Code, w.Body)
+	}
+	req := f.creator.tasks[0].HttpRequest
+	if req.Url != want || req.OidcToken.Audience != want {
+		t.Fatalf("task url %q audience %q, want %q from Host, not X-Forwarded-Host", req.Url, req.OidcToken.Audience, want)
+	}
+
+	data, err := json.Marshal(f.creator.lastMessage(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = httptest.NewRequest(http.MethodPost, cloudRunDeliveryPath, strings.NewReader(string(data)))
+	r.Host = host
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("delivery: %d %s", w.Code, w.Body)
+	}
+	if len(auth.audiences) != 1 || auth.audiences[0] != want {
+		t.Fatalf("delivery verified audiences %q, want %q", auth.audiences, want)
+	}
+
+	for _, other := range []string{"katabira.example.com", "attacker.example", "katabira-999999.asia-northeast1.run.app", "katabira-123456.asia-northeast1.run.app:8080"} {
+		r = httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("hi"))
+		r.Host = other
+		w = httptest.NewRecorder()
+		f.handler.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest || len(f.creator.tasks) != 1 {
+			t.Fatalf("webhook with Host %s: %d, %d tasks", other, w.Code, len(f.creator.tasks))
+		}
+	}
+	if ids := f.runIDs(t); len(ids) != 1 {
+		t.Fatalf("runs = %v, want only the first run", ids)
+	}
+
+	r = httptest.NewRequest(http.MethodPost, cloudRunDeliveryPath, strings.NewReader(string(data)))
+	r.Host = "attacker.example"
+	w = httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || len(auth.audiences) != 1 {
+		t.Fatalf("delivery with a foreign Host: %d, verified %q", w.Code, auth.audiences)
+	}
+}
+
+func TestResolveCloudRunHost(t *testing.T) {
+	answers := func(project, region string, err error) func(context.Context, string) (string, error) {
+		return func(_ context.Context, suffix string) (string, error) {
+			if err != nil {
+				return "", err
+			}
+			switch suffix {
+			case "project/numeric-project-id":
+				return project, nil
+			case "instance/region":
+				return region, nil
+			}
+			return "", errors.New("unexpected suffix " + suffix)
+		}
+	}
+	for _, tt := range []struct {
+		name    string
+		service string
+		get     func(context.Context, string) (string, error)
+		want    string
+		wantErr string
+	}{
+		{name: "region は projects/N/regions/R の形", service: "katabira", get: answers("123456", "projects/123456/regions/asia-northeast1", nil), want: "katabira-123456.asia-northeast1.run.app"},
+		{name: "region だけでもよい", service: "katabira", get: answers("123456", "asia-northeast1", nil), want: "katabira-123456.asia-northeast1.run.app"},
+		{name: "63 文字を超えると決定的な URL がない", service: strings.Repeat("s", 60), get: answers("123456", "asia-northeast1", nil), wantErr: "no deterministic run.app URL"},
+		{name: "メタデータサーバーに届かない", service: "katabira", get: answers("", "", errors.New("unreachable")), wantErr: "metadata server"},
+		{name: "ホストにならない答え", service: "katabira", get: answers("12 34", "asia-northeast1", nil), wantErr: "does not make a host"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveCloudRunHost(t.Context(), tt.service, tt.get)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Fatalf("host = %q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
 }

@@ -440,6 +440,9 @@ type acceptedRun struct {
 	endpoint  string
 	mediaType string
 	body      []byte
+	// requestHost is the Host of the webhook request that accepted the run.
+	// Cloud Tasks on Cloud Run without async.url delivers the run to it.
+	requestHost string
 }
 
 // asyncRunSubmitter hands accepted async runs to what executes them: this
@@ -680,12 +683,16 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 				return
 			}
 		}
-		job := acceptedRun{id: id, endpoint: ep.config.Path, mediaType: mediaType, body: body}
+		job := acceptedRun{id: id, endpoint: ep.config.Path, mediaType: mediaType, body: body, requestHost: r.Host}
 		if ep.config.Invocation == invocationAsync {
 			if err := submitter.checkSubmittable(job); err != nil {
 				slog.Warn("webhook rejected: cannot submit run", "path", ep.config.Path, "error", err)
 				if errors.Is(err, errRunTooLargeForCloudTasks) {
 					http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+					return
+				}
+				if errors.Is(err, errInvalidDeliveryHost) {
+					http.Error(w, "invalid host", http.StatusBadRequest)
 					return
 				}
 				http.Error(w, "cannot submit run", http.StatusInternalServerError)
