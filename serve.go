@@ -1,7 +1,6 @@
 package katabira
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -376,7 +375,10 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 		}
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(ctx, server, extension, &work)
+	handler := newWebhookHandler(ctx, server, &work, inMemorySubmitter(ctx, server, &work))
+	if extension != nil {
+		handler = withLambdaScope(extension, handler)
+	}
 	if extension != nil {
 		ridge.RunWithContext(ctx, address, "/", handler)
 	} else if err := listenAndServe(ctx, address, handler, server.readTimeout); err != nil {
@@ -417,24 +419,89 @@ func serveListener(ctx context.Context, listener net.Listener, handler http.Hand
 	return <-shutdownDone
 }
 
-// newWebhookHandler answers webhook requests and starts each accepted run in
-// the background. At most server.maxConcurrentRuns runs execute at once;
-// requests beyond that get 429 before a run is created. A slot is taken only
-// after the body is read and validated, so a client that sends its body
-// slowly cannot hold a slot without starting a run.
-func newWebhookHandler(serverCtx context.Context, server *preparedServer, extension *lambroutines.Extension, work *sync.WaitGroup) http.Handler {
-	slots := make(chan struct{}, server.maxConcurrentRuns)
-	byPath := map[string]preparedEndpoint{}
-	for _, ep := range server.endpoints {
-		byPath[ep.config.Path] = ep
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var scope *lambroutines.Scope
-		if extension != nil {
-			scope, _ = extension.StartScope(r.Context())
-			defer scope.End()
+type acceptedRun struct {
+	id        string
+	endpoint  string
+	mediaType string
+	body      []byte
+}
+
+// submitRun takes ownership of release on success and calls it when it no
+// longer needs the execution slot. On error the caller also calls release,
+// which returns the slot at most once.
+type submitRun func(ctx context.Context, job acceptedRun, release func()) error
+
+func (s *preparedServer) endpoint(path string) (preparedEndpoint, bool) {
+	for _, ep := range s.endpoints {
+		if ep.config.Path == path {
+			return ep, true
 		}
-		ep, ok := byPath[r.URL.Path]
+	}
+	return preparedEndpoint{}, false
+}
+
+func executeAcceptedRun(ctx context.Context, ep preparedEndpoint, job acceptedRun) (status string, results map[string]nodeResult) {
+	runDir := runDirectory(ep.plan.project, job.id)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			recordRunPanic(runDir, job.id, ep.config.Tag, recovered)
+			status, results = "failed", nil
+		}
+	}()
+	results, err := executePreparedProject(ctx, ep.plan, job.body, job.mediaType, io.Discard, "", job.id, true)
+	status = "success"
+	switch {
+	case errors.Is(err, errRunCanceled):
+		status = "canceled"
+		slog.Warn("webhook run canceled", "run_id", job.id, "error", err)
+	case err != nil:
+		status = "failed"
+		slog.Error("webhook run failed", "run_id", job.id, "error", err)
+	}
+	writeFinalRunStatus(runDir, job.id, status, ep.config.Tag, err)
+	return status, results
+}
+
+func inMemorySubmitter(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup) submitRun {
+	return func(ctx context.Context, job acceptedRun, release func()) error {
+		ep, ok := server.endpoint(job.endpoint)
+		if !ok {
+			return fmt.Errorf("unknown run endpoint %q", job.endpoint)
+		}
+		run := func(ctx context.Context) error {
+			defer release()
+			if status, _ := executeAcceptedRun(ctx, ep, job); status != "success" {
+				return fmt.Errorf("webhook run %s %s", job.id, status)
+			}
+			return nil
+		}
+		if scope, ok := lambroutines.ScopeFromContext(ctx); ok {
+			scope.Go(run)
+		} else {
+			work.Add(1)
+			go func() {
+				defer work.Done()
+				_ = run(serverCtx)
+			}()
+		}
+		return nil
+	}
+}
+
+func withLambdaScope(extension *lambroutines.Extension, handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scope, ctx := extension.StartScope(r.Context())
+		defer scope.End()
+		handler.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// newWebhookHandler takes an execution slot only after reading and validating
+// the request body. Requests beyond the limit get 429 before a run is created.
+func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup, submit submitRun) http.Handler {
+	slots := make(chan struct{}, server.maxConcurrentRuns)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ep, ok := server.endpoint(r.URL.Path)
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -510,10 +577,11 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "too many concurrent runs", http.StatusTooManyRequests)
 			return
 		}
+		release := sync.OnceFunc(func() { <-slots })
 		slotHandedToRun := false
 		defer func() {
 			if !slotHandedToRun {
-				<-slots
+				release()
 			}
 		}()
 		id, err := newRunID()
@@ -544,50 +612,25 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, extens
 			http.Error(w, "cannot save run", http.StatusInternalServerError)
 			return
 		}
-		run := func(runCtx context.Context) (status string, results map[string]nodeResult) {
-			defer func() { <-slots }()
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					recordRunPanic(runDir, id, ep.config.Tag, recovered)
-					status, results = "failed", nil
-				}
-			}()
-			var output bytes.Buffer
-			results, err := executePreparedProject(runCtx, ep.plan, bytes.NewReader(body), mediaType, &output, "", id, true)
-			status = "success"
-			switch {
-			case errors.Is(err, errRunCanceled):
-				status = "canceled"
-				slog.Warn("webhook run canceled", "run_id", id, "error", err)
-			case err != nil:
-				status = "failed"
-				slog.Error("webhook run failed", "run_id", id, "error", err)
-			}
-			writeFinalRunStatus(runDir, id, status, ep.config.Tag, err)
-			return status, results
-		}
-		slotHandedToRun = true
+		job := acceptedRun{id: id, endpoint: ep.config.Path, mediaType: mediaType, body: body}
 		if ep.config.Invocation == invocationSync {
+			slotHandedToRun = true
+			work.Add(1)
 			status, results := func() (string, map[string]nodeResult) {
-				work.Add(1)
 				defer work.Done()
-				return run(serverCtx)
+				defer release()
+				return executeAcceptedRun(serverCtx, ep, job)
 			}()
 			writeSyncRunResponse(w, ep, id, status, results)
 			return
 		}
-		backgroundRun := func(runCtx context.Context) error {
-			if status, _ := run(runCtx); status != "success" {
-				return fmt.Errorf("webhook run %s %s", id, status)
-			}
-			return nil
+		if err := submit(r.Context(), job, release); err != nil {
+			slog.Error("cannot submit webhook run", "run_id", id, "error", err)
+			writeFinalRunStatus(runDir, id, "failed", ep.config.Tag, err)
+			http.Error(w, "cannot submit run", http.StatusInternalServerError)
+			return
 		}
-		if scope != nil {
-			scope.Go(backgroundRun)
-		} else {
-			work.Add(1)
-			go func() { defer work.Done(); _ = backgroundRun(serverCtx) }()
-		}
+		slotHandedToRun = true
 		writeEndpointResponse(w, http.StatusAccepted, acceptedType, acceptedBody)
 	})
 }
