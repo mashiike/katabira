@@ -63,12 +63,14 @@ const defaultReadTimeout = 30 * time.Second
 const readHeaderTimeout = 10 * time.Second
 
 // preparedServer is everything serve needs to answer requests: the validated
-// endpoints, how many of their runs may execute at once, and how long a
-// request may take to arrive.
+// endpoints, how many of their runs may execute at once, how long a request
+// may take to arrive, and the Cloud Tasks delivery that async runs go
+// through when the profile selects it (nil for in-memory runs).
 type preparedServer struct {
 	endpoints         []preparedEndpoint
 	maxConcurrentRuns int
 	readTimeout       time.Duration
+	cloudTasks        *cloudTasksRunDelivery
 }
 
 type preparedEndpoint struct {
@@ -205,8 +207,17 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 		}
 		endpoints[len(endpoints)-1] = preparedEndpoint{config: ep, plan: plan, inputSchema: schema, authenticator: authenticator}
 	}
+	endpointPaths := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		endpointPaths = append(endpointPaths, ep.config.Path)
+	}
+	profile, runTimeout := endpoints[0].plan.profile, endpoints[0].plan.cfg.Run.Timeout
+	cloudTasks, err := prepareCloudTasksRunDelivery(&profile.Config.Async, endpointPaths, runTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("profile %q: %w", profile.Name, err)
+	}
 	prepared = true
-	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns, readTimeout: readTimeout}, nil
+	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns, readTimeout: readTimeout, cloudTasks: cloudTasks}, nil
 }
 
 // close stops the plugins started for every endpoint.
@@ -375,7 +386,12 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 		}
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(ctx, server, &work, inMemorySubmitter(ctx, server, &work))
+	if server.cloudTasks != nil {
+		if err := server.cloudTasks.connect(ctx); err != nil {
+			return err
+		}
+	}
+	handler := newWebhookHandler(ctx, server, &work, newAsyncRunSubmitter(ctx, server, &work))
 	if extension != nil {
 		handler = withLambdaScope(extension, handler)
 	}
@@ -426,10 +442,21 @@ type acceptedRun struct {
 	body      []byte
 }
 
-// submitRun takes ownership of release on success and calls it when it no
-// longer needs the execution slot. On error the caller also calls release,
-// which returns the slot at most once.
-type submitRun func(ctx context.Context, job acceptedRun, release func()) error
+// asyncRunSubmitter hands accepted async runs to what executes them: this
+// process (in-memory) or Cloud Tasks, which delivers them back to serve.
+type asyncRunSubmitter interface {
+	// executesOnSubmit reports whether submit starts the run in this process,
+	// so that the webhook takes an execution slot for it before the run is
+	// created. When false, the run takes a slot where it is delivered.
+	executesOnSubmit() bool
+	// checkSubmittable returns an error when submit could never take job.
+	// The webhook calls it before creating the run.
+	checkSubmittable(job acceptedRun) error
+	// submit takes ownership of release on success and calls it when it no
+	// longer needs the execution slot. On error the caller also calls release,
+	// which returns the slot at most once.
+	submit(ctx context.Context, job acceptedRun, release func()) error
+}
 
 func (s *preparedServer) endpoint(path string) (preparedEndpoint, bool) {
 	for _, ep := range s.endpoints {
@@ -462,7 +489,21 @@ func executeAcceptedRun(ctx context.Context, ep preparedEndpoint, job acceptedRu
 	return status, results
 }
 
-func inMemorySubmitter(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup) submitRun {
+// newAsyncRunSubmitter returns the submitter the profile selects: the Cloud
+// Tasks delivery when it has one, otherwise in-memory execution.
+func newAsyncRunSubmitter(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup) asyncRunSubmitter {
+	if server.cloudTasks != nil {
+		return server.cloudTasks
+	}
+	return newInMemorySubmitter(serverCtx, server, work)
+}
+
+// inMemorySubmitter executes each async run in this process: in a
+// goroutine with the server context, or with the lambroutines scope of the
+// request on Lambda.
+type inMemorySubmitter func(ctx context.Context, job acceptedRun, release func()) error
+
+func newInMemorySubmitter(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup) inMemorySubmitter {
 	return func(ctx context.Context, job acceptedRun, release func()) error {
 		ep, ok := server.endpoint(job.endpoint)
 		if !ok {
@@ -488,6 +529,56 @@ func inMemorySubmitter(serverCtx context.Context, server *preparedServer, work *
 	}
 }
 
+func (s inMemorySubmitter) executesOnSubmit() bool { return true }
+
+func (s inMemorySubmitter) checkSubmittable(acceptedRun) error { return nil }
+
+func (s inMemorySubmitter) submit(ctx context.Context, job acceptedRun, release func()) error {
+	return s(ctx, job, release)
+}
+
+// checkRunInput checks a request body against its endpoint's input: with an
+// input schema the body must be JSON, labeled as JSON, matching the schema;
+// without one, a body labeled as JSON must be valid JSON. On failure it
+// returns the HTTP status to answer and an error whose text is the response.
+func checkRunInput(ep preparedEndpoint, mediaType string, body []byte) (int, error) {
+	switch {
+	case ep.inputSchema != "":
+		if !isJSONMediaType(mediaType) {
+			return http.StatusUnsupportedMediaType, errors.New("input must be sent as application/json")
+		}
+		if !json.Valid(body) {
+			return http.StatusUnprocessableEntity, errors.New("input is not valid JSON")
+		}
+		if err := validateOutput(ep.inputSchema, body); err != nil {
+			return http.StatusUnprocessableEntity, fmt.Errorf("input: %w", err)
+		}
+		if _, err := decodeInputValue(ep.inputSchema, mediaType, body); err != nil {
+			return http.StatusUnprocessableEntity, err
+		}
+	case isJSONMediaType(mediaType):
+		if !json.Valid(body) {
+			return http.StatusBadRequest, errors.New("input is not valid JSON")
+		}
+	}
+	return 0, nil
+}
+
+// saveAcceptedRun creates the run directory with the request body as
+// input.txt and run.json marking the run accepted.
+func saveAcceptedRun(runDir string, body []byte, tag string) error {
+	if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
+		return fmt.Errorf("create run directory: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
+		return fmt.Errorf("save input: %w", err)
+	}
+	if err := writeJSON(filepath.Join(runDir, "run.json"), map[string]any{"run-format-version": runFormatVersion, "status": "accepted", "tag": tag}); err != nil {
+		return fmt.Errorf("save run.json: %w", err)
+	}
+	return nil
+}
+
 func withLambdaScope(extension *lambroutines.Extension, handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scope, ctx := extension.StartScope(r.Context())
@@ -497,10 +588,17 @@ func withLambdaScope(extension *lambroutines.Extension, handler http.Handler) ht
 }
 
 // newWebhookHandler takes an execution slot only after reading and validating
-// the request body. Requests beyond the limit get 429 before a run is created.
-func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup, submit submitRun) http.Handler {
+// the request body, for a sync run or an async run that submitter executes in
+// this process. Requests beyond the limit get 429 before a run is created.
+// With Cloud Tasks it also serves the deliveries at the queue's URL path,
+// which share the execution slots.
+func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup, submitter asyncRunSubmitter) http.Handler {
 	slots := make(chan struct{}, server.maxConcurrentRuns)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if d := server.cloudTasks; d != nil && r.URL.Path == d.deliveryPath {
+			d.serveDelivery(serverCtx, w, r, server, work, slots)
+			return
+		}
 		ep, ok := server.endpoint(r.URL.Path)
 		if !ok {
 			http.NotFound(w, r)
@@ -542,42 +640,25 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 			body = []byte(r.URL.RawQuery)
 			mediaType = ""
 		}
-		switch {
-		case ep.inputSchema != "":
-			if !isJSONMediaType(mediaType) {
-				http.Error(w, "input must be sent as application/json", http.StatusUnsupportedMediaType)
-				return
-			}
-			if !json.Valid(body) {
-				http.Error(w, "input is not valid JSON", http.StatusUnprocessableEntity)
-				return
-			}
-			if err := validateOutput(ep.inputSchema, body); err != nil {
-				http.Error(w, "input: "+err.Error(), http.StatusUnprocessableEntity)
-				return
-			}
-			if _, err := decodeInputValue(ep.inputSchema, mediaType, body); err != nil {
-				http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-				return
-			}
-		case isJSONMediaType(mediaType):
-			if !json.Valid(body) {
-				http.Error(w, "input is not valid JSON", http.StatusBadRequest)
-				return
-			}
+		if code, err := checkRunInput(ep, mediaType, body); err != nil {
+			http.Error(w, err.Error(), code)
+			return
 		}
 		if serverCtx.Err() != nil {
 			http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
 			return
 		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			slog.Warn("webhook rejected: too many concurrent runs", "path", ep.config.Path, "max_concurrent_runs", server.maxConcurrentRuns)
-			http.Error(w, "too many concurrent runs", http.StatusTooManyRequests)
-			return
+		release := func() {}
+		if ep.config.Invocation == invocationSync || submitter.executesOnSubmit() {
+			select {
+			case slots <- struct{}{}:
+			default:
+				slog.Warn("webhook rejected: too many concurrent runs", "path", ep.config.Path, "max_concurrent_runs", server.maxConcurrentRuns)
+				http.Error(w, "too many concurrent runs", http.StatusTooManyRequests)
+				return
+			}
+			release = sync.OnceFunc(func() { <-slots })
 		}
-		release := sync.OnceFunc(func() { <-slots })
 		slotHandedToRun := false
 		defer func() {
 			if !slotHandedToRun {
@@ -599,20 +680,32 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 				return
 			}
 		}
+		job := acceptedRun{id: id, endpoint: ep.config.Path, mediaType: mediaType, body: body}
+		if ep.config.Invocation == invocationAsync {
+			if err := submitter.checkSubmittable(job); err != nil {
+				slog.Warn("webhook rejected: cannot submit run", "path", ep.config.Path, "error", err)
+				if errors.Is(err, errRunTooLargeForCloudTasks) {
+					http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+					return
+				}
+				http.Error(w, "cannot submit run", http.StatusInternalServerError)
+				return
+			}
+		}
+		if d := server.cloudTasks; d != nil && ep.config.Invocation == invocationSync {
+			if !d.startExecuting(id) {
+				slog.Error("sync run ID is already executing", "run_id", id)
+				http.Error(w, "cannot create run", http.StatusInternalServerError)
+				return
+			}
+			defer d.finishExecuting(id)
+		}
 		runDir := runDirectory(ep.plan.project, id)
-		if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0700); err != nil {
-			http.Error(w, "cannot create run", http.StatusInternalServerError)
-			return
-		}
-		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
-			http.Error(w, "cannot save input", http.StatusInternalServerError)
-			return
-		}
-		if err := writeJSON(filepath.Join(runDir, "run.json"), map[string]any{"run-format-version": runFormatVersion, "status": "accepted", "tag": ep.config.Tag}); err != nil {
+		if err := saveAcceptedRun(runDir, body, ep.config.Tag); err != nil {
+			slog.Error("cannot save webhook run", "run_id", id, "error", err)
 			http.Error(w, "cannot save run", http.StatusInternalServerError)
 			return
 		}
-		job := acceptedRun{id: id, endpoint: ep.config.Path, mediaType: mediaType, body: body}
 		if ep.config.Invocation == invocationSync {
 			slotHandedToRun = true
 			work.Add(1)
@@ -624,9 +717,13 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 			writeSyncRunResponse(w, ep, id, status, results)
 			return
 		}
-		if err := submit(r.Context(), job, release); err != nil {
+		if err := submitter.submit(r.Context(), job, release); err != nil {
 			slog.Error("cannot submit webhook run", "run_id", id, "error", err)
-			writeFinalRunStatus(runDir, id, "failed", ep.config.Tag, err)
+			if d := server.cloudTasks; d != nil {
+				d.recordSubmitFailure(runDir, id, ep.config.Tag, err)
+			} else {
+				writeFinalRunStatus(runDir, id, "failed", ep.config.Tag, err)
+			}
 			http.Error(w, "cannot submit run", http.StatusInternalServerError)
 			return
 		}

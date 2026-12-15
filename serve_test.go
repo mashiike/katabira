@@ -79,7 +79,7 @@ func TestWebhookAcceptsValidatedInputAndRunsSelectedNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
+	handler := newWebhookHandler(context.Background(), server, &work, newInMemorySubmitter(context.Background(), server, &work))
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -215,7 +215,7 @@ func TestWebhookAuthenticatesBeforeStartingRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
+	handler := newWebhookHandler(context.Background(), server, &work, newInMemorySubmitter(context.Background(), server, &work))
 	request := func(method, path, authorization string) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader("hello"))
@@ -269,7 +269,7 @@ func TestWebhookUsesInjectedSubmitterForAsyncRuns(t *testing.T) {
 	t.Cleanup(server.close)
 	var jobs []acceptedRun
 	var work sync.WaitGroup
-	handler := newWebhookHandler(t.Context(), server, &work, func(_ context.Context, job acceptedRun, release func()) error {
+	handler := newWebhookHandler(t.Context(), server, &work, inMemorySubmitter(func(_ context.Context, job acceptedRun, release func()) error {
 		jobs = append(jobs, job)
 		if len(jobs) == 1 {
 			return errors.New("submit failed")
@@ -279,7 +279,7 @@ func TestWebhookUsesInjectedSubmitterForAsyncRuns(t *testing.T) {
 			return errors.New("submit failed after releasing slot")
 		}
 		return nil
-	})
+	}))
 	post := func(path string) int {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"request":"hello"}`))
 		req.Header.Set("Content-Type", "application/json")
@@ -333,7 +333,7 @@ func TestServeLimitsConcurrentRuns(t *testing.T) {
 		t.Fatalf("max concurrent runs = %d", server.maxConcurrentRuns)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
+	handler := newWebhookHandler(context.Background(), server, &work, newInMemorySubmitter(context.Background(), server, &work))
 	t.Cleanup(func() {
 		if err := os.WriteFile(release, nil, 0600); err != nil {
 			t.Error(err)
@@ -518,7 +518,7 @@ func TestServeCancelsRunsOnShutdown(t *testing.T) {
 	serverCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var work sync.WaitGroup
-	handler := newWebhookHandler(serverCtx, server, &work, inMemorySubmitter(serverCtx, server, &work))
+	handler := newWebhookHandler(serverCtx, server, &work, newInMemorySubmitter(serverCtx, server, &work))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
 	if w.Code != http.StatusAccepted {
@@ -590,7 +590,7 @@ func TestServeRecordsPanickingRunAsFailed(t *testing.T) {
 	broken.order = []string{"missing-node"}
 	server.endpoints[0].plan = &broken
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
+	handler := newWebhookHandler(context.Background(), server, &work, newInMemorySubmitter(context.Background(), server, &work))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader("go")))
 	if w.Code != http.StatusAccepted {
@@ -646,7 +646,7 @@ func TestSyncEndpointResponds(t *testing.T) {
 	serverCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var work sync.WaitGroup
-	handler := newWebhookHandler(serverCtx, server, &work, inMemorySubmitter(serverCtx, server, &work))
+	handler := newWebhookHandler(serverCtx, server, &work, newInMemorySubmitter(serverCtx, server, &work))
 	request := func(path string) *httptest.ResponseRecorder {
 		t.Helper()
 		w := httptest.NewRecorder()

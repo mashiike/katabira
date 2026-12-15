@@ -441,8 +441,32 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
   `curl --data` sends `application/x-www-form-urlencoded`, so add `-H 'Content-Type: application/json'` for JSON requests.
 - Every endpoint DAG is validated before the server starts.
 - Headers must arrive within 10 seconds and the whole request within `read-timeout`. Bodies over 10 MiB get `413`.
-- Requests beyond `max-concurrent-runs` get `429` and create no run. Runs are not queued.
+- Requests beyond `max-concurrent-runs` get `429` and create no run. Runs are not queued unless the profile sends async runs to Cloud Tasks (below).
 - On SIGINT or SIGTERM the server answers `503`, cancels running runs, and records them as `canceled`. A panic inside a run is recorded as `failed` and does not stop the server.
+
+### Async runs through Cloud Tasks
+
+By default an async run executes in the `serve` process that accepted it. A profile can send async runs to a Google Cloud Tasks queue instead; Cloud Tasks then delivers each run back to the same service, which executes it. No separate worker is needed.
+
+```yaml
+profiles:
+  main:
+    providers: { ... }
+    async:                                  # omit async to execute runs in memory
+      type: cloud-tasks                     # or in-memory
+      queue: projects/PROJECT/locations/LOCATION/queues/QUEUE
+      url: https://SERVICE.run.app/_katabira/tasks
+      service-account: tasks@PROJECT.iam.gserviceaccount.com
+      # audience: https://SERVICE.run.app   # default url
+```
+
+- `serve` creates tasks with ADC and needs `cloudtasks.tasks.create` on the queue and `iam.serviceAccounts.actAs` on `service-account`. Cloud Tasks POSTs to `url` with an ID token for `service-account`; katabira accepts only tokens from Google for `audience` whose `email` is `service-account`. On Cloud Run with IAM authentication, grant the service account `roles/run.invoker` and set `audience` to a value the service accepts as its audience when that is not `url`.
+- Anyone who can get an ID token of `service-account` for `audience`, by creating tasks in the queue or directly (for example with the Service Account Token Creator role, or by running code as that account), can start the workflow of any async endpoint without that endpoint's `auth`. Use a service account dedicated to the queue, and do not give Skills that read untrusted input a way to call Google Cloud APIs with the service's credentials.
+- `url` must be `https` and reachable by Cloud Tasks. katabira serves its path, which must not be an endpoint path.
+- Accepting an async request takes no slot of `max-concurrent-runs`; a delivery does, and Cloud Tasks retries it later when no slot is free. Sync endpoints still take a slot when accepted. Because accepting is no longer limited by running runs, put async endpoints behind authentication: each accepted request writes its body to the accepting instance's run directory, which stays there when another instance executes the run (on Cloud Run, that directory is in memory). `katabira clean` removes run directories.
+- The request body travels in the task and is stored by Cloud Tasks until the task is delivered. A body that makes the task body larger than 1 MiB less 16 KiB (about 750 KiB of request body, since it is base64-encoded) gets `413` and creates no run.
+- A delivered run that ends `success` or `failed` is not delivered again. A run canceled by shutdown is delivered again and runs from the start. Cloud Tasks also retries deliveries that katabira refuses, until the queue's retry limit; when the limit is reached first, an accepted run never executes.
+- Cloud Tasks waits at most 30 minutes for a delivery, and the platform may close the request sooner (for example, the Cloud Run request timeout). Keep `run.timeout` below both: a run still executing when the delivery is closed is delivered again, and run records are kept on each instance, so another instance runs it a second time.
 
 ### Sync endpoints and responses
 

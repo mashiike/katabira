@@ -151,7 +151,7 @@ func TestEndpointInputFollowsContentType(t *testing.T) {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
+	handler := newWebhookHandler(context.Background(), server, &work, newInMemorySubmitter(context.Background(), server, &work))
 	tests := []struct {
 		name        string
 		method      string
@@ -310,7 +310,7 @@ func TestResumeRestoresEndpointInputSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	var work sync.WaitGroup
-	handler := newWebhookHandler(context.Background(), server, &work, inMemorySubmitter(context.Background(), server, &work))
+	handler := newWebhookHandler(context.Background(), server, &work, newInMemorySubmitter(context.Background(), server, &work))
 	r := httptest.NewRequest(http.MethodPost, "/typed", strings.NewReader(`{"channel":"x"}`))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()

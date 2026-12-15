@@ -20,6 +20,7 @@ type profileFile struct {
 type executionProfile struct {
 	Default   profileDefault       `yaml:"default"`
 	Providers map[string]yaml.Node `yaml:"providers"`
+	Async     yaml.Node            `yaml:"async"`
 }
 
 // profileDefault is the provider and model a profile uses for nodes that no
