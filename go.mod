@@ -19,7 +19,7 @@ require (
 	github.com/hashicorp/go-plugin v1.8.0
 	github.com/mashiike/lambroutines v0.0.2
 	github.com/modelcontextprotocol/go-sdk v1.8.0
-	github.com/nikolalohinski/gonja/v2 v2.9.1
+	github.com/nikolalohinski/gonja/v2 v2.10.0
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/santhosh-tekuri/jsonschema v1.2.4
 	go.uber.org/mock v0.6.0
