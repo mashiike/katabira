@@ -102,7 +102,7 @@ permissions:
 
 run:
   timeout: 30m         # the longest one run may take; no limit when omitted
-  store: "{{ env('KATABIRA_RUN_STORE', '') }}"  # s3:// or gs:// URI that keeps a copy of run records; local only when empty
+  store: "{{ env('KATABIRA_RUN_STORE', '') }}"  # a local directory for the runs, or an s3:// or gs:// URI that keeps a copy of them
 ```
 
 Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`, `+timeout`) set config; other keys name the next directory or node. Deeper levels win.
@@ -469,7 +469,7 @@ profiles:
 - Accepting an async request takes no slot of `max-concurrent-runs`; a delivery does, and Cloud Tasks retries it later when no slot is free. Sync endpoints still take a slot when accepted. Because accepting is no longer limited by running runs, put async endpoints behind authentication: each accepted request writes its body to the accepting instance's run directory, which stays there when another instance executes the run (on Cloud Run, that directory is in memory). `katabira clean` removes run directories.
 - The request body travels in the task and is stored by Cloud Tasks until the task is delivered. A body that makes the task body larger than 1 MiB less 16 KiB (about 750 KiB of request body, since it is base64-encoded) gets `413` and creates no run.
 - katabira acknowledges a run that ends `success` or `failed` with HTTP `200`. A run canceled by shutdown can be delivered again and runs from the start. Cloud Tasks also retries deliveries that katabira refuses, until the queue's retry limit; when the limit is reached first, an accepted run never executes.
-- Cloud Tasks waits at most 30 minutes for a delivery, and the platform may close the request sooner (for example, the Cloud Run request timeout). Keep `run.timeout` below both: a run still executing when the delivery is closed is delivered again, and unless `run.store` is set, run records are kept on each instance, so another instance runs it a second time. With `run.store` a run that already ended is not run again, but a run still executing on one instance can still be started on another.
+- Cloud Tasks waits at most 30 minutes for a delivery, and the platform may close the request sooner (for example, the Cloud Run request timeout). Keep `run.timeout` below both: a run still executing when the delivery is closed is delivered again, and unless `run.store` is an object storage URI, run records are kept on each instance, so another instance runs it a second time. With one, a run that already ended is not run again, but a run still executing on one instance can still be started on another.
 
 ### Sync endpoints and responses
 
@@ -568,11 +568,11 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
     └── ...             # rendered template, trace, and the Skill's final answer
 ```
 
-`KATABIRA_RUNS_DIR` moves the directory that holds the runs. `katabira clean` removes `.katabira/runs/`, or under `KATABIRA_RUNS_DIR` only the subdirectories that are runs.
+`run.store` set to a local path, such as `path/to/run`, moves the directory that holds the runs; a relative path is under the project. Otherwise `KATABIRA_RUNS_DIR` moves it. `katabira clean` removes `.katabira/runs/`, or in a moved directory only the subdirectories that are runs.
 
 ### Keeping run records in object storage
 
-`run.store` in `katabira.yml` names a bucket that keeps a copy of every run, for runs on Lambda or on several Cloud Run instances whose local directory does not last. It accepts `env()`, so one project can keep runs locally on your machine and in a bucket when deployed; an empty value keeps them only in the local directory.
+`run.store` set to a URI (any value containing `://`) names a bucket that keeps a copy of every run, for runs on Lambda or on several Cloud Run instances whose local directory does not last. It accepts `env()`, so one project can keep runs locally on your machine and in a bucket when deployed; an empty value or a path keeps them only in the local directory.
 
 ```yaml
 run:

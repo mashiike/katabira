@@ -49,7 +49,7 @@ func runSkill(ctx context.Context, project, runDir, nodeDir string, n *node, ren
 	}
 	runArtifacts := filepath.Dir(runDir)
 	if _, inside := relSegments(runArtifacts, project); inside {
-		return nodeResult{Status: "failed", Remarks: fmt.Sprintf("the run artifacts directory %s contains the project, so Skill nodes cannot be kept out of other runs; set KATABIRA_RUNS_DIR to a directory that does not contain the project", runArtifacts)}
+		return nodeResult{Status: "failed", Remarks: fmt.Sprintf("the run artifacts directory %s contains the project, so Skill nodes cannot be kept out of other runs; set run.store or KATABIRA_RUNS_DIR to a directory that does not contain the project", runArtifacts)}
 	}
 	runArtifactsRule, err := directoryDenyRule("Read", runArtifacts)
 	if err != nil {

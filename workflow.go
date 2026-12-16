@@ -462,7 +462,7 @@ func parseProjectConfig(data []byte) (projectConfig, error) {
 	}
 	cfg.Run.Store = strings.TrimSpace(store)
 	if cfg.Run.Store != "" {
-		if _, err := parseRunStoreURI(cfg.Run.Store); err != nil {
+		if err := validateRunStore(cfg.Run.Store); err != nil {
 			return projectConfig{}, err
 		}
 	}

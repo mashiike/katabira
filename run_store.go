@@ -74,7 +74,7 @@ func parseRunStoreURI(raw string) (runStoreLocation, error) {
 	}
 	driver, ok := runStoreDrivers[u.Scheme]
 	if !ok {
-		return runStoreLocation{}, fmt.Errorf("run.store must be a URI starting with s3:// or gs://, got %q; leave it empty to keep run records only in the local run directory (KATABIRA_RUNS_DIR)", raw)
+		return runStoreLocation{}, fmt.Errorf("run.store must be a local directory or a URI starting with s3:// or gs://, got %q", raw)
 	}
 	if u.Host == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
 		return runStoreLocation{}, fmt.Errorf("run.store must look like %s://<bucket>/<prefix>, got %q", u.Scheme, raw)
@@ -100,10 +100,41 @@ func parseRunStoreURI(raw string) (runStoreLocation, error) {
 	return runStoreLocation{uri: raw, scheme: u.Scheme, bucket: u.Host, prefix: prefix, query: query}, nil
 }
 
-// openRunStore returns the store raw names, or nil for "", which keeps run
-// records only in the local run directory.
+// isRunStoreURI reports whether a run.store value names object storage.
+// Any other value is a local directory that holds the runs.
+func isRunStoreURI(raw string) bool {
+	return strings.Contains(raw, "://")
+}
+
+// validateRunStore checks a run.store value: a local directory, or a URI
+// that parseRunStoreURI accepts.
+func validateRunStore(raw string) error {
+	if !isRunStoreURI(raw) {
+		return nil
+	}
+	_, err := parseRunStoreURI(raw)
+	return err
+}
+
+// localRunStore returns the directory that run.store of project names when
+// it is a local path, relative paths being under project. It returns "" when
+// run.store is empty, a URI, or katabira.yml cannot be read, which the
+// caller reports elsewhere.
+func localRunStore(project string) string {
+	cfg, err := loadProjectConfig(project)
+	if err != nil || cfg.Run.Store == "" || isRunStoreURI(cfg.Run.Store) {
+		return ""
+	}
+	if filepath.IsAbs(cfg.Run.Store) {
+		return filepath.Clean(cfg.Run.Store)
+	}
+	return filepath.Join(project, cfg.Run.Store)
+}
+
+// openRunStore returns the object storage raw names, or nil for "" and for a
+// local directory, whose runs are written there directly.
 func openRunStore(ctx context.Context, raw string) (runStore, error) {
-	if raw == "" {
+	if raw == "" || !isRunStoreURI(raw) {
 		return nil, nil
 	}
 	loc, err := parseRunStoreURI(raw)
