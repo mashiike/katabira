@@ -48,7 +48,7 @@ func (c *recordingTaskCreator) createTask(ctx context.Context, queueName string,
 	return err
 }
 
-func (c *recordingTaskCreator) lastMessage(t *testing.T) cloudTasksRunMessage {
+func (c *recordingTaskCreator) lastMessage(t *testing.T) asyncRunMessage {
 	t.Helper()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -59,7 +59,7 @@ func (c *recordingTaskCreator) lastMessage(t *testing.T) cloudTasksRunMessage {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var message cloudTasksRunMessage
+	var message asyncRunMessage
 	if err := json.Unmarshal(data, &message); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestPrepareCloudTasksRunDelivery(t *testing.T) {
 		{name: "in-memory を明示", section: "type: in-memory"},
 		{name: "in-memory に未知のキー", section: "type: in-memory\nqueue: x", wantErr: "async:"},
 		{name: "type を省略", section: "queue: projects/p/locations/l/queues/q", wantErr: "async.type must be one of"},
-		{name: "未知の type", section: "type: sqs", wantErr: "async.type must be one of"},
+		{name: "未知の type", section: "type: rabbitmq", wantErr: "async.type must be one of"},
 		{name: "type を env() で書いても切り替わらない", section: "type: \"{{ env('KATABIRA_TEST_ASYNC_TYPE') }}\"", wantErr: "async.type must be one of"},
 		{
 			name:         "audience は url が既定、queue は env() を展開",
@@ -282,7 +282,7 @@ func (f *cloudTasksServeFixture) post(path, contentType, body string) *httptest.
 	return w
 }
 
-func (f *cloudTasksServeFixture) deliver(t *testing.T, message cloudTasksRunMessage) *httptest.ResponseRecorder {
+func (f *cloudTasksServeFixture) deliver(t *testing.T, message asyncRunMessage) *httptest.ResponseRecorder {
 	t.Helper()
 	data, err := json.Marshal(message)
 	if err != nil {
@@ -291,13 +291,13 @@ func (f *cloudTasksServeFixture) deliver(t *testing.T, message cloudTasksRunMess
 	return f.post(f.delivery.deliveryPath, "application/json", string(data))
 }
 
-func (f *cloudTasksServeFixture) newMessage(t *testing.T, endpoint, input string) cloudTasksRunMessage {
+func (f *cloudTasksServeFixture) newMessage(t *testing.T, endpoint, input string) asyncRunMessage {
 	t.Helper()
 	id, err := newRunID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return cloudTasksRunMessage{RunFormatVersion: runFormatVersion, RunID: id, Endpoint: endpoint, Input: []byte(input)}
+	return asyncRunMessage{RunFormatVersion: runFormatVersion, RunID: id, Endpoint: endpoint, Input: []byte(input)}
 }
 
 func (f *cloudTasksServeFixture) runIDs(t *testing.T) []string {
@@ -587,15 +587,15 @@ func TestCloudTasksDelivery(t *testing.T) {
 		valid := f.newMessage(t, "/hook", "go")
 		tests := []struct {
 			name    string
-			message cloudTasksRunMessage
+			message asyncRunMessage
 			raw     string
 		}{
-			{name: "パスを含む run ID", message: cloudTasksRunMessage{RunFormatVersion: runFormatVersion, RunID: "../escape", Endpoint: "/hook"}},
+			{name: "パスを含む run ID", message: asyncRunMessage{RunFormatVersion: runFormatVersion, RunID: "../escape", Endpoint: "/hook"}},
 			{name: "知らない endpoint", message: f.newMessage(t, "/unknown", "go")},
 			{name: "sync endpoint", message: f.newMessage(t, "/sync", "go")},
-			{name: "形式バージョン違い", message: cloudTasksRunMessage{RunFormatVersion: "v-old", RunID: valid.RunID, Endpoint: "/hook"}},
-			{name: "スキーマに合わない入力", message: cloudTasksRunMessage{RunFormatVersion: runFormatVersion, RunID: valid.RunID, Endpoint: "/typed", InputMediaType: "application/json", Input: []byte(`{"other":1}`)}},
-			{name: "JSON と称する壊れた入力", message: cloudTasksRunMessage{RunFormatVersion: runFormatVersion, RunID: valid.RunID, Endpoint: "/hook", InputMediaType: "application/json", Input: []byte(`{`)}},
+			{name: "形式バージョン違い", message: asyncRunMessage{RunFormatVersion: "v-old", RunID: valid.RunID, Endpoint: "/hook"}},
+			{name: "スキーマに合わない入力", message: asyncRunMessage{RunFormatVersion: runFormatVersion, RunID: valid.RunID, Endpoint: "/typed", InputMediaType: "application/json", Input: []byte(`{"other":1}`)}},
+			{name: "JSON と称する壊れた入力", message: asyncRunMessage{RunFormatVersion: runFormatVersion, RunID: valid.RunID, Endpoint: "/hook", InputMediaType: "application/json", Input: []byte(`{`)}},
 			{name: "未知のフィールド", raw: `{"run-format-version":"` + runFormatVersion + `","run-id":"` + valid.RunID + `","endpoint":"/hook","extra":1}`},
 			{name: "後ろに余計なデータ", raw: `{"run-format-version":"` + runFormatVersion + `","run-id":"` + valid.RunID + `","endpoint":"/hook"} {}`},
 			{name: "JSON でない", raw: "nope"},
@@ -978,4 +978,11 @@ func TestResolveCloudRunHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// prepareCloudTasksRunDelivery returns the Cloud Tasks delivery that the
+// async section selects, or nil.
+func prepareCloudTasksRunDelivery(section *yaml.Node, endpointPaths []string, runTimeout time.Duration) (*cloudTasksRunDelivery, error) {
+	q, err := prepareAsyncQueue(section, endpointPaths, runTimeout)
+	return q.cloudTasks, err
 }

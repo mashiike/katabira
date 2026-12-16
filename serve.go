@@ -64,13 +64,36 @@ const readHeaderTimeout = 10 * time.Second
 
 // preparedServer is everything serve needs to answer requests: the validated
 // endpoints, how many of their runs may execute at once, how long a request
-// may take to arrive, and the Cloud Tasks delivery that async runs go
-// through when the profile selects it (nil for in-memory runs).
+// may take to arrive, and the queue that async runs go through when the
+// profile selects one (both nil for in-memory runs).
 type preparedServer struct {
 	endpoints         []preparedEndpoint
 	maxConcurrentRuns int
 	readTimeout       time.Duration
 	cloudTasks        *cloudTasksRunDelivery
+	sqs               *sqsRunQueue
+
+	slotsOnce sync.Once
+	slots     chan struct{}
+}
+
+// runSlots returns the execution slots that webhook runs and queue
+// deliveries share: one buffered place for each of maxConcurrentRuns.
+func (s *preparedServer) runSlots() chan struct{} {
+	s.slotsOnce.Do(func() { s.slots = make(chan struct{}, s.maxConcurrentRuns) })
+	return s.slots
+}
+
+// deliveredRuns returns the runs executing in this process when async runs
+// go through a queue that delivers them back, or nil for in-memory runs.
+func (s *preparedServer) deliveredRuns() *deliveredRuns {
+	switch {
+	case s.cloudTasks != nil:
+		return &s.cloudTasks.deliveredRuns
+	case s.sqs != nil:
+		return &s.sqs.deliveredRuns
+	}
+	return nil
 }
 
 type preparedEndpoint struct {
@@ -217,12 +240,12 @@ func prepareServer(ctx context.Context, project, profilesPath, profileName strin
 		endpointPaths = append(endpointPaths, ep.config.Path)
 	}
 	profile, runTimeout := endpoints[0].plan.profile, endpoints[0].plan.cfg.Run.Timeout
-	cloudTasks, err := prepareCloudTasksRunDelivery(&profile.Config.Async, endpointPaths, runTimeout)
+	queue, err := prepareAsyncQueue(&profile.Config.Async, endpointPaths, runTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("profile %q: %w", profile.Name, err)
 	}
 	prepared = true
-	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns, readTimeout: readTimeout, cloudTasks: cloudTasks}, nil
+	return &preparedServer{endpoints: endpoints, maxConcurrentRuns: maxConcurrentRuns, readTimeout: readTimeout, cloudTasks: queue.cloudTasks, sqs: queue.sqs}, nil
 }
 
 // close stops the plugins started for every endpoint.
@@ -396,14 +419,33 @@ func serveProject(ctx context.Context, project, profilesPath, profileName, addre
 			return err
 		}
 	}
+	if server.sqs != nil {
+		if err := server.sqs.connect(ctx); err != nil {
+			return err
+		}
+	}
 	handler := newWebhookHandler(ctx, server, &work, newAsyncRunSubmitter(ctx, server, &work))
 	if extension != nil {
 		handler = withLambdaScope(extension, handler)
 	}
-	if extension != nil {
+	switch {
+	case extension != nil && server.sqs != nil && ridge.AsLambdaHandler():
+		if err := runLambdaWithSQS(ctx, server, &work, handler); err != nil {
+			return err
+		}
+	case extension != nil:
 		ridge.RunWithContext(ctx, address, "/", handler)
-	} else if err := listenAndServe(ctx, address, handler, server.readTimeout); err != nil {
-		return err
+	default:
+		if server.sqs != nil {
+			work.Add(1)
+			go func() {
+				defer work.Done()
+				server.sqs.poll(ctx, server, &work)
+			}()
+		}
+		if err := listenAndServe(ctx, address, handler, server.readTimeout); err != nil {
+			return err
+		}
 	}
 	work.Wait()
 	return nil
@@ -503,6 +545,9 @@ func newAsyncRunSubmitter(serverCtx context.Context, server *preparedServer, wor
 	if server.cloudTasks != nil {
 		return server.cloudTasks
 	}
+	if server.sqs != nil {
+		return server.sqs
+	}
 	return newInMemorySubmitter(serverCtx, server, work)
 }
 
@@ -601,10 +646,10 @@ func withLambdaScope(extension *lambroutines.Extension, handler http.Handler) ht
 // With Cloud Tasks it also serves the deliveries at the queue's URL path,
 // which share the execution slots.
 func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup, submitter asyncRunSubmitter) http.Handler {
-	slots := make(chan struct{}, server.maxConcurrentRuns)
+	slots := server.runSlots()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if d := server.cloudTasks; d != nil && r.URL.Path == d.deliveryPath {
-			d.serveDelivery(serverCtx, w, r, server, work, slots)
+			d.serveDelivery(serverCtx, w, r, server, work)
 			return
 		}
 		ep, ok := server.endpoint(r.URL.Path)
@@ -692,7 +737,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 		if ep.config.Invocation == invocationAsync {
 			if err := submitter.checkSubmittable(job); err != nil {
 				slog.Warn("webhook rejected: cannot submit run", "path", ep.config.Path, "error", err)
-				if errors.Is(err, errRunTooLargeForCloudTasks) {
+				if errors.Is(err, errRunTooLargeForQueue) {
 					http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 					return
 				}
@@ -704,7 +749,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 				return
 			}
 		}
-		if d := server.cloudTasks; d != nil && ep.config.Invocation == invocationSync {
+		if d := server.deliveredRuns(); d != nil && ep.config.Invocation == invocationSync {
 			if !d.startExecuting(id) {
 				slog.Error("sync run ID is already executing", "run_id", id)
 				http.Error(w, "cannot create run", http.StatusInternalServerError)
@@ -731,7 +776,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 		}
 		if err := submitter.submit(r.Context(), job, release); err != nil {
 			slog.Error("cannot submit webhook run", "run_id", id, "error", err)
-			if d := server.cloudTasks; d != nil {
+			if d := server.deliveredRuns(); d != nil {
 				d.recordSubmitFailure(ep.plan.store, runDir, id, ep.config.Tag, err)
 			} else {
 				writeFinalRunStatus(ep.plan.store, runDir, id, "failed", ep.config.Tag, err)

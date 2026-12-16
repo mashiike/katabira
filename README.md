@@ -443,7 +443,7 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
 - For an endpoint without an `input` schema, an empty GET body uses the raw query string as text.
 - Every endpoint DAG is validated before the server starts.
 - Headers must arrive within 10 seconds and the whole request within `read-timeout`. Bodies over 10 MiB get `413`.
-- When all `max-concurrent-runs` slots are occupied, sync and in-memory async requests get `429` and create no run. With Cloud Tasks, the limit applies to deliveries.
+- When all `max-concurrent-runs` slots are occupied, sync and in-memory async requests get `429` and create no run. With Cloud Tasks or SQS, the limit applies to deliveries.
 - On SIGINT or SIGTERM the server answers `503`, cancels running runs, and records them as `canceled`. A panic inside a run is recorded as `failed` and does not stop the server.
 
 ### Async runs through Cloud Tasks
@@ -470,6 +470,26 @@ profiles:
 - The request body travels in the task and is stored by Cloud Tasks until the task is delivered. A body that makes the task body larger than 1 MiB less 16 KiB (about 750 KiB of request body, since it is base64-encoded) gets `413` and creates no run.
 - katabira acknowledges a run that ends `success` or `failed` with HTTP `200`. A run canceled by shutdown can be delivered again and runs from the start. Cloud Tasks also retries deliveries that katabira refuses, until the queue's retry limit; when the limit is reached first, an accepted run never executes.
 - Cloud Tasks waits at most 30 minutes for a delivery, and the platform may close the request sooner (for example, the Cloud Run request timeout). Keep `run.timeout` below both: a run still executing when the delivery is closed is delivered again, and unless `run.store` is set, run records are kept on each instance, so another instance runs it a second time. With `run.store` a run that already ended is not run again, but a run still executing on one instance can still be started on another.
+
+### Async runs through Amazon SQS
+
+A profile can also send async runs to an Amazon SQS queue. The same `katabira serve` receives them back and executes them: on AWS Lambda through the queue's event source mapping, elsewhere by long polling the queue itself.
+
+```yaml
+profiles:
+  main:
+    providers: { ... }
+    async:
+      type: sqs
+      queue-url: https://sqs.ap-northeast-1.amazonaws.com/123456789012/katabira
+```
+
+- `serve` uses the default AWS configuration and needs `sqs:SendMessage` and `sqs:GetQueueAttributes` on the queue; outside Lambda also `sqs:ReceiveMessage`, `sqs:DeleteMessage`, and `sqs:ChangeMessageVisibility`. `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_SQS` points it at a local emulator such as [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/) or ElasticMQ.
+- On Lambda, add the queue as an event source of the same function with `ReportBatchItemFailures` enabled; otherwise Lambda deletes the messages of runs that could not start. Set the queue's visibility timeout above the function timeout (AWS recommends six times it). An invocation with SQS records executes their runs concurrently, within `max-concurrent-runs`; any other invocation is an HTTP event, as with Ridge. `RIDGE_STREAMING_RESPONSE` is not supported with SQS.
+- Outside Lambda, `serve` receives up to as many messages as it has free slots, and extends the visibility of a running message by the queue's visibility timeout at half of it.
+- katabira deletes a message when its run ends `success` or `failed`, including a redelivery of a run already settled on the same instance or, with `run.store`, on any instance. A run that cannot start (every slot taken, shutting down, already executing) or a message katabira cannot accept is left for redelivery; give the queue a redrive policy with a dead-letter queue so that such messages do not return forever.
+- The request body travels in the message. A body that makes the message larger than the queue's `MaximumMessageSize` gets `413` and creates no run.
+- Anyone who can send messages to the queue can start the workflow of any async endpoint without that endpoint's `auth`. Restrict `sqs:SendMessage` to the service.
 
 ### Sync endpoints and responses
 
@@ -549,7 +569,7 @@ The issuer is discovered on the first request. Until discovery succeeds the endp
 
 ### AWS Lambda
 
-On Lambda, `serve` accepts HTTP events through [Ridge](https://github.com/fujiwara/ridge) and keeps async runs going after the 202 response with [lambroutines](https://github.com/mashiike/lambroutines). A sync run executes inside the invocation, so a run longer than the function timeout ends without a response. Each execution environment takes the next request only after its runs finish, so limit total concurrency with the function's reserved concurrency rather than `max-concurrent-runs`.
+On Lambda, `serve` accepts HTTP events through [Ridge](https://github.com/fujiwara/ridge) (and SQS events with `async.type: sqs`) and keeps in-memory async runs going after the 202 response with [lambroutines](https://github.com/mashiike/lambroutines). A sync run executes inside the invocation, so a run longer than the function timeout ends without a response. Each execution environment takes the next request only after its runs finish, so limit total concurrency with the function's reserved concurrency rather than `max-concurrent-runs`.
 
 Plugins run on Lambda as child processes of `serve`. Run `katabira deps --platform linux/arm64` (or `linux/amd64`) before packaging, and put the project with its `install-path` and `katabira.lock` in the function's .zip. You may leave out the `<os>_<arch>` directories of other platforms, but keep the function's directory whole: `serve` refuses an executable without the `.verified` file that `katabira deps` writes next to it. Local plugins cannot be used there.
 

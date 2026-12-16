@@ -18,9 +18,9 @@
 
 ### 実行基盤ごとのキュー
 
-- 決まっていないこと — Cloud Tasks を使う構成以外でも非同期 run に永続キューが要るか。
+- 決まっていないこと — Cloud Tasks と SQS 以外の実行基盤でも非同期 run に永続キューが要るか。
 - 論点になる理由 — キューを導入する場合は、受理と記録の順序、再配信、書き込みが必要なノードの扱いが関係する。
-- 関係する仕様 — [Cloud Tasks](design.md#cloud-tasks-での非同期実行)、[Lambda](design.md#lambda)、[実行記録と再開](design.md#実行記録と再開)
+- 関係する仕様 — [Cloud Tasks](design.md#cloud-tasks-での非同期実行)、[SQS](design.md#amazon-sqs-での非同期実行)、[Lambda](design.md#lambda)、[実行記録と再開](design.md#実行記録と再開)
 
 ### 再配信された run の重複実行と途中からの再開
 
