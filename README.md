@@ -3,19 +3,19 @@
 katabira is a CLI that runs a workflow of LLM agent skills and shell scripts as a DAG.
 
 - Each node is a `SKILL.md` (an LLM agent) or a `*.sh` script under `nodes/`.
-- Nodes depend on each other through `{{ ref('node') }}` in their templates, and read the request with `{{ input() }}`.
+- Nodes depend on each other through `ref('node')` or `output('node')` in their templates, and read the request with `{{ input() }}`.
 - Tools available to a skill are declared with `allowed-tools`, following the [Agent Skills](https://agentskills.io/specification) specification.
 - Every run keeps its input, node results, and traces under `.katabira/runs/`, and an interrupted run can be resumed.
 - `katabira serve` starts runs from authenticated webhooks, locally or on AWS Lambda.
 
-katabira is at v0.0.0: the project file format (`config-version: v0`) and the run file format (`run-format-version: v0`) may still change.
+The project file format (`config-version: v0`) and the run file format (`run-format-version: v0`) may still change. For the project specification and terminology, see the [design](docs/design.md) and [glossary](GLOSSARY.md).
 
 ## Install
 
 Download a release binary for Linux or macOS (amd64 or arm64) from [GitHub Releases](https://github.com/mashiike/katabira/releases). Each release has one archive per platform, named `katabira_<version>_<os>_<arch>.tar.gz`, and a `checksums.txt` with their SHA-256 sums.
 
 ```sh
-VERSION=v0.1.0   # the release to install
+VERSION=v0.0.1   # the release to install
 OS=linux         # linux or darwin
 ARCH=amd64       # amd64 or arm64
 curl -fsSLO "https://github.com/mashiike/katabira/releases/download/${VERSION}/katabira_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -133,7 +133,7 @@ metadata:
 
 ### Output schemas
 
-A schema file (any `*.yml` under `nodes/`) lists nodes with an optional `config:` and `output:`. `output` describes a flat JSON object whose fields are scalars or arrays of scalars:
+A schema file (a `*.yml` or `*.yaml` file under `nodes/` outside Skill directories) lists nodes with an optional `config:` and `output:`. `output` describes a flat JSON object whose fields are scalars or arrays of scalars:
 
 ```yaml
 nodes:
@@ -279,7 +279,7 @@ checksum:
 ## How a run works
 
 1. Read the request: standard input for `katabira run` (text, or JSON with `--input json`), the request body for `serve`. With `--tag NAME`, select only nodes carrying that tag; otherwise select every node.
-2. Render every node template once to collect `ref()` calls, build the DAG, and reject cycles.
+2. Render every selected node template once to collect `ref()` and `output()` calls, build the DAG, and reject cycles.
 3. Run nodes one at a time in dependency order. A node whose upstream did not succeed is `skipped`.
 4. Save each node's result to `.katabira/runs/<run-id>/nodes/<id>/result.json`.
 
@@ -364,14 +364,14 @@ SIGINT or SIGTERM cancels the run: no further node starts, and a node that faile
 
 ## Tool permissions
 
-`allowed-tools` grants a Skill node its tools: `Read`, `Glob`, `Grep`, `Write` (also granted by `Edit(...)`), `Bash`, `ReadNodeResult`, `WebSearch`, `WebFetch`, and MCP tools. Rules use the Claude Code syntax:
+`allowed-tools` grants `Read`, `Glob`, `Grep`, `Write` (also granted by `Edit(...)`), `Bash`, `WebSearch`, `WebFetch`, and MCP tools. A Skill node with dependencies gets `ReadNodeResult` for its declared upstream nodes in the same run. Rules use the Claude Code syntax:
 
 ```yaml
 allowed-tools: Read Grep Edit(reports/**) Bash(git status) Bash(jq:*) WebSearch
 ```
 
 - File tools work in the project directory and the temp directories; `Read(//abs/path/**)` or `Read(~/path/**)` opens other places.
-- These are always denied, whatever the rules say: editing `katabira.yml`, `katabira.lock`, `nodes/**`, `.mcp.json`, `.git/**`, and every `local` plugin directory; reading `profiles.yml`, `.katabira/**`, the run artifacts directory, the plugin `install-path`, and the selected profile file. Add more in `permissions.deny`.
+- Built-in rules deny edits to `katabira.yml`, `katabira.yaml`, `katabira.lock`, `nodes/**`, `.mcp.json`, `.git/**`, and every `local` plugin directory. They deny reads and edits of `profiles.yml`, `profiles.yaml`, and the selected profile file, and deny reads of `.katabira/**`, the run artifacts directory, and the plugin `install-path`. Add project rules in `permissions.deny`.
 - A Skill node that changes a protected file fails, and the run stops.
 - Bash accepts only plain commands joined by `&&`, `||`, `;`, and `|`. Deny rules apply to redirection targets and to the file operands of `cat`, `head`, `tail`, `sed`, and `tee`, as in Claude Code.
 - Bash rules are not a security boundary around files: other commands (`grep -r .`, `tar`, scripts) can still read denied files, and GNU sed's `e` command runs any command. Commands such as `cp` can also replace a shell node, which katabira later runs with its full environment, or a plugin executable, which receives the plugin's `profiles.yml` entry. Give Skills that read untrusted input narrow `Bash(...)` rules, or none.
@@ -439,9 +439,10 @@ curl -X POST -H "Authorization: Bearer $KATABIRA_WEBHOOK_TOKEN" \
   | without `input` | anything else, or none | the body as text, even when it looks like JSON |
 
   `curl --data` sends `application/x-www-form-urlencoded`, so add `-H 'Content-Type: application/json'` for JSON requests.
+- For an endpoint without an `input` schema, an empty GET body uses the raw query string as text.
 - Every endpoint DAG is validated before the server starts.
 - Headers must arrive within 10 seconds and the whole request within `read-timeout`. Bodies over 10 MiB get `413`.
-- Requests beyond `max-concurrent-runs` get `429` and create no run. Runs are not queued unless the profile sends async runs to Cloud Tasks (below).
+- When all `max-concurrent-runs` slots are occupied, sync and in-memory async requests get `429` and create no run. With Cloud Tasks, the limit applies to deliveries.
 - On SIGINT or SIGTERM the server answers `503`, cancels running runs, and records them as `canceled`. A panic inside a run is recorded as `failed` and does not stop the server.
 
 ### Async runs through Cloud Tasks
@@ -466,7 +467,7 @@ profiles:
 - On Cloud Run (where `K_SERVICE` is set), `url` may be omitted. At startup `serve` reads the project number and region from the metadata server and uses only the service's deterministic URL, `https://SERVICE-PROJECT_NUMBER.REGION.run.app/_katabira/tasks` (`SERVICE` is `K_SERVICE`): a webhook request whose `Host` is that host sends its task there, with `audience` defaulting to that URL, and a delivery is checked against it. Any other `Host` gets `400`: the hash URL, tagged revision URLs, custom domains, and whatever a load balancer passes, because a foreign `Host` would send the service account's ID token to that host, such as a service of the same name in another project. Set `url` to receive webhooks on those, or when the service name and project number are over 63 characters and the service has no deterministic URL. `X-Forwarded-Host` and `Forwarded` are never read, because Cloud Run passes the values a client sends. Outside Cloud Run, including `katabira validate` in CI, `url` is required unless `K_SERVICE` is set.
 - Accepting an async request takes no slot of `max-concurrent-runs`; a delivery does, and Cloud Tasks retries it later when no slot is free. Sync endpoints still take a slot when accepted. Because accepting is no longer limited by running runs, put async endpoints behind authentication: each accepted request writes its body to the accepting instance's run directory, which stays there when another instance executes the run (on Cloud Run, that directory is in memory). `katabira clean` removes run directories.
 - The request body travels in the task and is stored by Cloud Tasks until the task is delivered. A body that makes the task body larger than 1 MiB less 16 KiB (about 750 KiB of request body, since it is base64-encoded) gets `413` and creates no run.
-- A delivered run that ends `success` or `failed` is not delivered again. A run canceled by shutdown is delivered again and runs from the start. Cloud Tasks also retries deliveries that katabira refuses, until the queue's retry limit; when the limit is reached first, an accepted run never executes.
+- katabira acknowledges a run that ends `success` or `failed` with HTTP `200`. A run canceled by shutdown can be delivered again and runs from the start. Cloud Tasks also retries deliveries that katabira refuses, until the queue's retry limit; when the limit is reached first, an accepted run never executes.
 - Cloud Tasks waits at most 30 minutes for a delivery, and the platform may close the request sooner (for example, the Cloud Run request timeout). Keep `run.timeout` below both: a run still executing when the delivery is closed is delivered again, and run records are kept on each instance, so another instance runs it a second time.
 
 ### Sync endpoints and responses
@@ -576,6 +577,8 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 - MCP resources and prompts are not supported yet; only MCP tools are exposed to Skill nodes.
 - `katabira deps` installs plugins only from GitHub Releases on github.com, by exact version, for Linux, macOS, and FreeBSD.
 - A plugin built with `pkg/katabiraplugin` exits when katabira is killed with SIGKILL. A plugin written another way keeps running after that unless it watches for its parent itself.
+
+See the [roadmap](docs/roadmap.md) for candidate features.
 
 ## License
 

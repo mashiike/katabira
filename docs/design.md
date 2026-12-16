@@ -1,65 +1,195 @@
-# Katabira の確定済み設計
-
-この文書は、これまでの議論で採用した設計を記録する。実装済みという意味ではない。現行コードとの差と、まだ決めていない点は [discussion.md](discussion.md) に記す。
+# katabira の設計
 
 ## 目的と実行単位
 
-Katabira は、プロジェクト内のファイルから依存グラフを準備し、Agent Skills と shell script をノードとして実行する Agentic Workflow エンジンである。`run` は一回の実行リクエストを処理する。タグを指定しなければ全ノードを実行対象とする。タグを指定すると、そのタグを持つノードを選んで今回の DAG を構築する。`serve` は複数の Webhook エンドポイントから実行を開始する。A2A エンドポイントは対象に含めない。
+katabira は、ファイルで定義した依存グラフに従って LLM エージェントとシェルスクリプトを実行する Go CLI である。エージェントの実行に Google ADK を使い、本体を単一の実行ファイルとして配布する。
 
-本体は Go で書き、Agent の実行には Google ADK を使う。単一実行ファイルでの配布を重視する。非 Agent ノードは `.sh` を一種類目のコードノードとする。
+ワークフローはノードと依存関係の定義であり、run は一つのリクエストを処理する単位である。 `run` は標準入力から一回の実行を開始し、`serve` は HTTP Webhook ごとに実行を開始する。どちらも、タグを指定するとそのタグの付いたノードだけを選ぶ。省略時は全ノードを選ぶ。タグ選択によって依存ノードが自動で追加されることはない。
 
 ## プロジェクトとノード
 
-```text
-project/
-├── katabira.yml
-├── profiles.yml
-├── .gitignore
-└── nodes/
-    └── sample/
-        ├── criteria/SKILL.md
-        ├── gemini/SKILL.md
-        ├── prepare-report.sh
-        └── schema.yml
-```
+- `katabira.yml` は `config-version: v0` を必須とし、`name`、`profile`、`nodes`、`endpoints`、`serve`、`run`、`permissions`、`plugins` を設定できる。プロジェクト設定と既定のプロファイルファイルは `.yml` と `.yaml` の両方に対応し、両方があると警告して `.yml` を使う。
+- `nodes/` の下を再帰的に探索する。ドットで始まる下位ディレクトリを除外する。 `SKILL.md` のある下位ディレクトリは一つの Skill ノードとなり、配下を別のノードとして探索しない。それ以外の `.sh` ファイルは shell ノードとなる。
+- Skill ノードの ID はディレクトリ名、shell ノードの ID は拡張子を除いたファイル名である。親ディレクトリは ID に含めず、プロジェクト内での重複はエラーとする。
+- Skill ディレクトリ外の `nodes/` 配下にある `.yml` と `.yaml` はスキーマファイルとなる。 `nodes:` に既存のノード ID を `name` として列挙し、`description`、`config`、`output` を任意で指定できる。同じノードを複数のスキーマファイルに定義するとエラーになる。
+- `SKILL.md` のフロントマターは [Agent Skills 仕様](https://agentskills.io/specification) に従い、`name`、`description`、`license`、`compatibility`、`allowed-tools`、`metadata` を受け付ける。katabira の `provider`、`model`、`bash-envs`、`tags`、`timeout` は文字列の `metadata` に置き、リストは空白で区切る。
 
-- `nodes/` 以下を再帰的に探索する。`SKILL.md` を置いたディレクトリが Skill ノードであり、その下は Skill の構成要素として扱う。下位の `.sh` は別ノードにしない。`SKILL.md` の入れ子も扱わない。
-- `.sh` ファイルは shell ノードである。たとえば `nodes/sample/reports/prepare-report.sh` のノード ID は `prepare-report` であり、親ディレクトリ名は ID に含めない。一方、`nodes/sample/criteria/SKILL.md` がある場合、その下の `prepare-report.sh` は別ノードにしない。
-- `katabira init` は質問を通じてサンプルプロジェクトと `.gitignore` を作る。サンプルノードは `nodes/sample/` に置く。
-- ローカルでは `.katabira/` を実行時に作り、`.gitignore` で除外する。実行記録は `.katabira/runs/<run-id>/` 以下に置く。Lambda では読み取り専用のコード領域を避け、既定では `/tmp/.katabira/runs/<run-id>/` を使う。`KATABIRA_RUNS_DIR` で変更できる。
+### ノード設定の優先順位
+
+優先順位は上から順に次のとおり。
+
+1. `SKILL.md` の `metadata`
+2. スキーマファイルの `config`
+3. `katabira.yml` の `nodes`。より深い階層を優先する
+4. プロファイルの `default`
+
+`provider`、`model`、`timeout` は最上位の設定値を使う。 `bash-envs` と `tags` は各層の値を合わせる。Skill ノードには最終的に `provider` と `model` の両方が必要になる。
+
+`katabira.yml` の `nodes` では `+provider`、`+model`、`+bash-envs`、`+tags`、`+timeout` が設定キーとなる。他のキーは `nodes/` からのディレクトリやノードの階層に対応する。未知の `+` キーはエラーとなり、どのノードにも対応しない階層には警告を出す。
+
+### サンプルと検証コマンド
+
+`katabira init` はプロジェクト名と既定のプロバイダ・モデルを尋ね、プロジェクト設定、`.gitignore`、`nodes/sample/` のサンプルを作る。 `criteria` が比較条件と `report_dir` を決め、`gemini`、`claude`、`gpt` の調査を `synthesis` が統合する。 `prepare-report` が `criteria` の出力を使って保存先を準備し、`write-report` は `prepare-report` と `synthesis` を待って書き込む。比較とレポートの作成はサンプルのノードで定義する。
+
+`graph` は依存グラフと表示ノードの説明を示し、注目ノードと深さを指定できる。 `validate` はタグで絞らないプロジェクトと定義された全エンドポイントの準備を検証する。検証ではノード本体を実行しない。 `skills install` はエージェント向けのプロジェクト編集 Skill をインストールする。利用例は [README のコマンド一覧](../README.md#commands) にある。
 
 ## グラフとテンプレート
 
-ノード内の `{{ ref('node-id') }}` は上流ノードへの依存を表す。テンプレートは準備時と実行時に評価する。準備時の `ref` は依存を収集し、実行時の `ref` はその実行に属する上流結果を指す。タグで選んだノード集合は両フェーズで固定する。`selected('node-id')` を使うと、共有ノードは今回選ばれた上流ノードだけを `ref` できる。タグ付き実行と `serve` では、実行時に準備時にない `ref` が現れたらエラーにする。`{{ output('node-id') }}` も依存を表すが、置き場所ではなく上流結果の `output` の値を返す。出力スキーマがあればスキーマの全項目を持つオブジェクト、なければノードが書いた JSON の値（オブジェクトや文字列）そのものである。準備時はスキーマのゼロ値を返すので、スキーマがあれば項目名の誤りは準備時に検出でき、スキーマのない値は準備時にどの項目にも答えるので、その項目名の誤りはノードの実行時に分かる。一方、出力値による分岐の中でだけ呼ぶ `ref`・`output` は依存として収集できない。
+ノード本文は Gonja のテンプレートである。準備時は `execute = false` で評価し、実際に呼ばれた `ref('id')` と `output('id')` を依存に加える。このとき作る DAG は循環を許さない。実行時は `execute = true` で、選択済みの同じノード集合と実際の値を使って再評価する。 `selected('id')` を使うと、共有ノードは今回選択された上流だけに依存できる。
 
-`{{ input() }}` は実行への入力を返す。エンドポイントに `input` スキーマがあれば検証済みのオブジェクト、なければ `Content-Type` が `application/json`（または `+json` の型）の本文は JSON の値、それ以外はテキストである。`input` スキーマのあるエンドポイントは JSON 以外の `Content-Type` を 415 で拒否し、スキーマのないエンドポイントは JSON と名乗って JSON でない本文を 400 で拒否する。`run` は `--input json` を指定したときだけ標準入力を JSON として扱い、JSON でなければ実行を始めない。`input()`・`output()` の項目の参照（`input().channel` など）は使えるが、上流や入力の形が変わると壊れやすいので公式には非推奨とし、`tojson` で丸ごと渡す使い方を勧める。
+### 結果参照と値の参照
 
-テンプレート関数は `env`、`ref`、`output`、`input`、`selected` を使う。プロファイルでは `env` のみ、Skill と shell ノードでは５つとも使える。エンドポイントのレスポンス本文では `output`、`status` と `run_id` だけを使い、秘匿値や run の置き場所を応答に出さないよう `env` と `ref` は渡さない。ノードの実行可否を決める条件はノード定義側に持ち、エンジンが評価する方向とする。条件式の設定構文と実行規則はまだ確定していない。
+| 呼び出し | 実行時に返すもの |
+| --- | --- |
+| `ref('id')` | shell ノードには上流の `result.json` のパス。Skill ノードには `ReadNodeResult` に渡す `<run-id>/<id>`。 |
+| `output('id')` | 上流結果の `output` に保存した JSON 値。スキーマがある場合は全フィールドを持つオブジェクトで、省略された任意フィールドは `none` になる。 |
+| `input()` | 実行の入力。CLI の入力モードやエンドポイントの入力スキーマとメディアタイプに従ってデコードする。 |
 
-## プロファイルと Agent 設定
+実行時の `ref()` と `output()` には、同じ run 内で成功した上流結果が必要となる。値による分岐で実行時に初めて到達する呼び出しは、準備時に依存として捕捉できない。タグ付き `run` と `serve` は未宣言の呼び出しを拒否する。タグなしの `run` は、そのノードが同じ run ですでに成功していれば参照できる。
 
-プロジェクトの `profiles.yml` を既定とし、CLI 引数で別のファイルを選べる。プロジェクト設定が使用するプロファイルを指定する。プロファイルは複数プロバイダの認証設定を持てる。既定の provider / model はセットで選び、各 Skill の YAML frontmatter などで provider と model を上書きできる。ノードごとのプロファイル切り替えは想定しない。認証情報の参照には `{{ env('NAME') }}` を使える。
+準備時の `input()` と `output()` はスキーマがあれば各フィールドのゼロ値を返す。配列には要素が一つあり、存在しないフィールドや `[0]` 以外の要素を参照すると準備時に失敗する。スキーマがなければ任意のフィールドに応答する代替値を返す。 `graph` の入力にもエンドポイントのスキーマは適用しない。 `input()` や `output()` のフィールド参照は可能だが、形に依存しないよう `tojson` で値全体を渡すことを推奨する。JSON の整数は `int64` に収まる場合はその整数型で扱い、スキーマなしの値でそれ以外の数値は `json.Number` として精度を保つ。デコードは呼び出しごとに行う。
 
-現在の対象プロバイダは Gemini、Claude、OpenAI、Ollama、Bedrock である。Claude には API key と WIF を用意し、WIF の認証元には AWS STS、GitHub Actions、gcloud を含める。Bedrock は AWS 認証を使う。
+### 評価環境
 
-## Skill のツールと MCP
+- ノード本文では `env`、`ref`、`output`、`input`、`selected`、`execute`、`run_id` が使える。shell ノードは実行時に `gcp_secret()` で Secret Manager のバージョンを ADC で取得できる。値を含む `rendered.sh` は run ディレクトリにモード `0600` で保存する。
+- 制御構文は `if`、`for`、`raw`、`set` を許可する。 `include`、`extends`、`import`、`macro` は無効とする。区切り文字は固定で、リテラルの `{{ }}` は `{% raw %}` で囲む。
+- `fromjson` は JSON テキストをデコードする。準備時は入力の値を確定できないのでスキーマなしの代替値を返す。 `shell_quote` は `/bin/sh` 向けに値を引用し、エラー値をそのまま伝える。
+- 欠けた任意フィールドや JSON の `null` は `none` となり、本文では `None` とレンダリングされる。 `default` フィルターで `none` を置き換えるには第2引数に `true` を渡す。 `is none` で判定できる。 `for`、`length`、大小比較などは `none` に対してエラーになる。
+- 未定義変数とテンプレート評価中の panic はレンダリングエラーになる。 `env()`、`ref()`、`output()`、`input()` のエラーは、フィルターが戻り値を置き換えてもレンダリングを失敗させる。
 
-Skill の `allowed-tools` が使用可能なツールを指定する。`WebSearch` と `WebFetch` は共通のツール名で公開し、実際の処理は選択したプロバイダに委ねる。Ollama の WebSearch は未対応エラーとし、WebFetch は Katabira 側で処理する。
+## 実行入力
 
-MCP サーバー設定には `.mcp.json` を使い、プロジェクトルート、`nodes/` 以下の祖先ディレクトリ、Skill ディレクトリに置ける。同名サーバーは Skill に近い定義が全体を置き換え、別名の定義は継承する。Skill の `allowed-tools` が `MCP(server:tool)` または `MCP(server:*)` で許可したサーバーだけを実行時に接続する。stdio と Streamable HTTP に対応し、tools を使う。resources と prompts は未対応である。設定の文字列値には `env()` と `aws_ssm()` を使え、SSM は AWS SDK の標準認証設定を使う。
+`run` の `--input text|json` は標準入力の扱いを選ぶ。既定は `text` とする。 `json` は `application/json` として読み、無効な JSON は実行を作る前に拒否する。
 
-## 実行結果
+`serve` では `Content-Type` のメディアタイプを使う。JSON として扱うのは `application/json` と `application/*+json` である。スキーマのない GET で本文が空の場合は、クエリ文字列を展開せずテキストとして渡す。
 
-各ノードは実行制御に必要な結果をエンジンへ返す。成功・失敗・下流スキップなどの状態と、必要な remarks を扱う。ノード結果と実行記録は run ディレクトリに保存し、後続ノードは `ref` や専用ツールから参照できる。
+| 入力スキーマ | JSON メディアタイプ | それ以外または指定なし |
+| --- | --- | --- |
+| あり | 検証済みオブジェクト。無効な JSON やスキーマ違反は `422`。 | `415`。 |
+| なし | JSON の値。無効な JSON は `400`。 | テキスト。 |
 
-`result.json` はノード間で共通の形とする。`raw` はノードの元の出力テキストを保存する string である。成功時の `output` は、ノード定義に `output` がある場合は raw を JSON として解析・検証した object、定義がない場合はノードが書いた JSON の値をそのまま保存する。解析・検証に失敗した場合も raw を残し、ノードを失敗として扱い、`output` は保存しない。失敗やスキップでは `output` がない場合がある。
+エンドポイントの `input` スキーマは外部入力を検証する。ノードが生成するデータの契約は各ノードの出力スキーマで定義する。Skill ノードには入力のテキストを最初のメッセージとして渡し、型付きの入力はテンプレートの `input()` で得られる。
 
-run ディレクトリに保存する JSON（`selection.json`、`state.json`、`result.json`、`serve` の `run.json`）には、保存形式の版を `run-format-version` として記録する。現行は `v0` である。katabira が v0 の間は、ユーザーが明示したときだけ版を上げる。v1 以降は、run が書くファイルやその形を変えるたびに版を上げる。`selection.json` には実行への入力の media type（`input-media-type`）と、`serve` から始まった run ならその endpoint のパス（`endpoint`）も記録し、`--resume` は同じ扱いで `input()` を返す。`--resume` は版が記録されていない、または異なる run を再開しない。
+## ノード実行と出力
 
-Skill の出力定義は、スキーマファイルの `output:` のほか、`SKILL.md` 本文の `json output-schema` コードフェンスにも置ける。フェンスにはスキーマファイルと同じフィールドの並びを JSON で書き、katabira はフェンスを指示文から除いて、そこから作った JSON Schema を指示文に加える。同じノードの出力定義を両方に書くとエラーにする。将来どちらか一方に寄せるかは未決である。A2A の複数 Part と raw の対応も、A2A 実装時に検討する。
+エンジンは依存順に一つずつノードを実行する。上流の失敗や `skip_downstream` は下流を `skipped` にする。 `skip_downstream` 自体は実行全体の失敗として扱わない。
 
-## 初期の公開面
+Skill ノードはレンダリングした `SKILL.md` 本文をエージェントの指示に使う。shell ノードはレンダリングしたスクリプトをプロジェクトディレクトリで `/bin/sh` に渡し、`KATABIRA_RESULT_FILE` が示すファイルから結果を受け取る。両者の制御 JSON は `status`、`output`、`remarks` を持つ。ノードが報告できる状態は `success`、`failed`、`skip_downstream` で、`skipped` と `canceled` はエンジンが記録する。
 
-`katabira run` は入力を受けて一回実行する。`--tag` を省略すると全ノードを対象とする。`katabira serve` のエンドポイントは `katabira.yml` に複数定義でき、それぞれ `path`、`methods`、省略可能な `tag` と `input` を持つ。`input` があれば構造化 JSON 入力を必須とし、なければ自由な本文を受け取る。`methods` の既定は POST で、OPTIONS は共通に応答する。`tag` を省略すると全ノードを対象とする。すべてのエンドポイントの DAG を起動時に検証し、不成立なら `serve` は起動しない。エンドポイントは `invocation` で `async`（既定）と `sync` を選ぶ。`async` は受け付けたリクエストに 202 Accepted を返し、非同期で処理する。ローカルは goroutine、Lambda は Ridge と lambroutines internal extension を使う。`sync` は実行の終了を待って応答する。成功なら 200、失敗なら 500、キャンセルなら 503 を返す。レスポンス本文は既定で空とし、`response` の `content-type` と `body` テンプレートで決める。失敗とキャンセルの応答は常に空本文である。各エンドポイントは `auth` を必須とし、`bearer`・`basic`・`oidc` のいずれかで認証する。認証なしで公開するには `type: none` を明示する。A2A エンドポイントと共有 Artifact 機構は未実装である。
+### 出力スキーマ
 
-現在の CLI には、依存グラフを表示する `graph` と実行記録を片付ける `clean` もある。`graph` は注目ノードと深さを指定でき、表示ノードの description を示す。
+出力スキーマはフラットな JSON オブジェクトを定義し、フィールドにスカラー（`string`、`number`、`integer`、`boolean`）またはその配列を使える。両種のノードはスキーマファイルの `output:` で宣言できる。Skill ノードは同じフィールド一覧を JSON で、本文中の一つの `json output-schema` コードフェンスにも宣言できる。両方に宣言するとエラーになる。フェンスは指示から除き、宣言から作った JSON Schema を指示に加える。shell ノードの結果はスクリプト終了後に検証する。
+
+### `raw` と `output`
+
+`result.json` の共通フィールドは `run-format-version`、`status`、`raw` と、値がある場合の `output`、`remarks` である。 `raw` はノードの出力をテキストとして保持する JSON 文字列である。ノードの制御 JSON にある出力が文字列ならその中身を保存し、その他の JSON 値なら JSON のテキストを保存する。
+
+成功には `null` 以外の出力値が必要となる。出力スキーマがあれば `raw` を JSON として解析して検証したオブジェクトを `output` に保存する。スキーマがなければノードが書いた JSON 値をその型のまま保存する。出力の解析や検証に失敗したときは取得済みの `raw` を残し、ノードを失敗として記録して `output` を省く。型を保持する理由は [ADR 0001](adr/0001-preserve-json-output.md) に記載する。
+
+## 実行記録と再開
+
+実行記録の既定ディレクトリはローカルでは `<project>/.katabira/runs/<run-id>/`、Lambda では `/tmp/.katabira/runs/<run-id>/` である。ローカルのサンプルは `.katabira/` を Git の対象から除外する。 `KATABIRA_RUNS_DIR` で実行記録の親ディレクトリを変更できる。
+
+| ファイル | 内容 |
+| --- | --- |
+| `input.txt` | run 全体の入力。 |
+| `selection.json` | タグ、ノード順、入力メディアタイプ（`input-media-type`）、Webhook の場合は `endpoint`。 |
+| `state.json` | ノードごとの状態。 |
+| `run.json` | Webhook での実行状態。 `accepted` から `success`、`failed`、`canceled` のいずれかに遷移する。 |
+| `nodes/<id>/result.json` | ノード結果。 |
+| `nodes/<id>/final.txt` | Skill ノードが返した最終応答。 |
+
+JSON の主要な実行記録（`selection.json`、`state.json`、`result.json`、`run.json`）に `run-format-version: v0` を記録する。この版は run ディレクトリ全体の形式を表す。
+
+`run --resume` は保存済みの入力とメディアタイプで再開し、成功済みの結果を検証して再利用する。結果未保存のノードと成功以外のノードは再実行の対象となる。 `selection.json` がない場合、または選択記録や選択されたノードの保存済み結果に版がないか異なる場合は拒否する。タグ、エンドポイント、ノード順が保存時と異なる場合も拒否する。Webhook から開始した実行の再開には同じパスのエンドポイントが必要で、その入力スキーマを使う。 `--resume` と `--input` は併用できない。
+
+`clean` は既定のローカルディレクトリをまとめて削除する。 `KATABIRA_RUNS_DIR` の指定時と Lambda では、直下にあり `selection.json` または `run.json` を持つ実行ディレクトリだけを削除する。
+
+## タイムアウトとキャンセル
+
+ノードの `timeout` と `run.timeout` は任意で、既定では制限しない。ノードが時間切れになると `failed` となる。実行全体が時間切れになると実行中のノードを停止し、新しいノードを開始せず、実行を `failed` とする。
+
+SIGINT または SIGTERM で実行をキャンセルし、`serve` は新しいリクエストを `503` で拒否する。キャンセル後に次のノードは開始せず、キャンセルにより停止したノードと実行を `canceled` とする。シグナル前に全ノードが完了した実行は元の結果を保持する。二度目のシグナルで即時終了する。Webhook の run 中の panic はその実行の失敗として扱い、サーバーは処理を続ける。SIGKILL や Lambda のタイムアウトでプロセスが強制終了すると、最終状態を書けず `run.json` が `accepted` のまま残ることがある。
+
+## プロファイルとプロバイダ
+
+プロファイルは `profiles.yml` の `profiles.<name>.default` に既定の provider と model、`providers` に各プロバイダの設定と認証を持つ。CLI の `--profiles` でファイルを、`--profile` やプロジェクトの `profile` で名前を指定できる。ファイル内の名前は CLI、プロジェクト設定、既定の `main` の順で選ぶ。一つの run で使うプロファイルは一つとする。プロファイルの `async` は非同期 Webhook の実行方式を選ぶ。プロバイダには自身の設定だけを渡し、値のテンプレートは `env()` だけを使える。組み込みプロバイダの設定では未知のキーをエラーにする。
+
+プロファイルファイルがなく CLI とプロジェクトで指定もない場合、`init` と同じ既定設定を持つ組み込みプロファイルを使う。選択された Skill ノードが使うプロバイダを準備時に構築する。構築できない場合は実行やサーバーの起動を拒否する。同一の実行で各ノードがプロバイダを共有し、`serve` ではエンドポイント単位でリクエスト間でも共有する。終了時と準備失敗時には取得済みのリソースを閉じる。
+
+組み込みプロバイダは `gemini`（`google`）、`anthropic`（`claude`）、`openai`、`ollama`、`bedrock`。Gemini API は API キー、Vertex AI は ADC を使う。Claude は API キーまたは WIF（AWS STS、GitHub Actions、gcloud）、Bedrock は AWS の標準認証を使える。対応する認証と設定例は [README のプロファイル節](../README.md#profilesyml) にある。
+
+`WebSearch` と `WebFetch` はプロバイダ共通のツール名である。プロバイダが検索を提供しない場合は `WebSearch` を未対応とし、取得を提供しない場合には katabira の取得処理を使う。
+
+## プロバイダプラグイン
+
+プラグインの拡張点はプロバイダである。 `plugins.packages` の各項目は組み込み名・別名と重複しない `name` と、`source`（`github.com/<owner>/<repo>`）および固定の `version`、または開発用の `local` を持つ。 `install-path`（既定 `.katabira/plugins`）と `local` はプロジェクト配下のディレクトリに限る。 `serve` はローカルプラグインを拒否する。
+
+- `deps` は github.com の GitHub Releases から Linux、macOS、FreeBSD 向けのプラットフォーム別の `_<GOOS>_<GOARCH>.tar.gz` を解決する。一つのプラットフォームに複数の候補があればエラーになる。チェックサムファイルは `checksums.txt` または `*_checksums.txt` のいずれか一つを要求する。認証トークンはリダイレクト時も API ホストにだけ渡す。
+- `katabira.lock` は `lock-version: v0`、各宣言の `name`、`source`、`version`、`local` に基づく `declaration-hash`、各リリースのチェックサムファイル名とプラットフォーム別アセットの SHA-256 を記録する。ローカルプラグインでは `local` を記録する。
+- アーカイブのルート直下の通常ファイル `katabira-plugin-<name>` だけを取り出す。検証済みの配置を一時ディレクトリからリネームし、取得元と SHA-256 を示す `.verified` を実行ファイルの隣に置く。 `deps` はマーカーがロックと一致しなければ再インストールする。 `run` と `serve` は宣言ハッシュ、ロックされたバージョン、マーカー、実行ファイルの種類を確認してから起動する。
+- ホストは go-plugin と gRPC で子プロセスに接続する。モデルのリクエストとレスポンスは ADK の型を JSON として送る。設定は JSON で一度だけ `Configure` に渡す。ホストから継承する環境変数は `PATH`、`HOME`、`USER`、`LANG`、`LC_*`、`TMPDIR` に限る。
+- 公開の Go インターフェースとハンドシェイクは [pkg/katabiraplugin](../pkg/katabiraplugin/) に置く。 `ServeProvider` は呼び出し単位で panic を処理し、親プロセスが変わったら終了する。ワイヤ形式は [katabira_plugin_v1.proto](../pkg/katabiraplugin/pluginpb/katabira_plugin_v1.proto) で定義する。
+
+## ツール権限
+
+Skill の `allowed-tools` は `Read`、`Glob`、`Grep`、`Write`（`Edit` で許可）、`Bash`、`WebSearch`、`WebFetch` と MCP ツールの許可に使う。 `ReadNodeResult` は依存を持つ Skill に提供し、同一 run の宣言済みの上流だけを参照できる。
+
+### ファイルアクセスと Bash
+
+- ファイルツールの既定範囲はプロジェクト内と一時ディレクトリとする。組み込みの拒否規則を優先し、プロジェクト単位で `permissions.deny` を追加できる。
+- `katabira.yml`、`katabira.yaml`、`katabira.lock`、`nodes/**`、`.mcp.json`、`.git/**`、ローカルプラグインのディレクトリの編集を拒否する。 `profiles.yml`、`profiles.yaml`、選択されたプロファイルファイルは読み取りと編集の両方を拒否する。 `.katabira/**`、実行記録の親ディレクトリ、プラグインの `install-path` の読み取りを拒否する。選択されたプロファイルはプロジェクト外にあってもファイルの同一性で保護する。実行記録の親ディレクトリがプロジェクトを内包する場合は Skill ノードを失敗させる。
+- Bash は POSIX sh として解析し、単純コマンドと `&&`、`||`、`;`、`|` での連結を許可する。ツールの環境変数は `PATH`、`HOME`、`USER`、`LANG`、`LC_*`、`TMPDIR` と `bash-envs` で追加した名前に限る。
+- リダイレクトにはファイルツールと同じ範囲と拒否規則を適用する。 `cat`、`head`、`tail`、`sed`、`tee` のファイル引数には Read と Edit の拒否規則を適用し、プロジェクト範囲の制限は適用しない。 `tee`、`sed -i` と `-I`、sed スクリプトの `w` と `W` の対象は書き込み扱いとし、sed の入力ファイル、`-f`、`r`、`R` の対象は読み取り扱いとする。
+- sed の長いオプションは GNU sed のオプションまたは一意に特定できる接頭辞に限る。単独の `-i`、`-I`、`-l` で GNU と BSD の引数解釈が異なる場合、オプション名以外の引数をファイルとスクリプトの両方として検査する。シェルとパターン解釈が異なる `[ ]`、ユーザー指定のチルダ展開、波括弧展開などの引数は拒否する。リテラルの `cd` 後に現れる相対パスは、`command`、`builtin`、`exec` 経由の場合も、取りうる最大 32 個の作業ディレクトリから解決する。
+- ファイルやリダイレクトの検査は Bash コマンド自体のファイルアクセスを隔離しない。コマンドが直接開くファイルやプロジェクト外の `.git` に保護を広げる仕組みではない。GNU sed のコマンド実行機能も Bash の権限で動く。信頼できない入力を読む Skill の Bash 許可は操作単位で絞る。Skill による保護対象ファイルの変更を検出した場合は、そのノードを失敗として実行を停止する。
+
+### MCP
+
+`.mcp.json` はプロジェクトルート、`nodes/` 配下の祖先ディレクトリ、Skill ディレクトリに置ける。異なるサーバー名の定義は継承し、同名なら Skill に最も近い定義がそのサーバーの設定全体を置き換える。
+
+`MCP(server:tool)` または `MCP(server:*)` で許可されたサーバーだけを Skill の実行時に解決・接続し、ノードの終了時に閉じる。stdio と Streamable HTTP の tools に対応する。MCP サーバーはファイルアクセスや Bash の許可と独立した権限で動作する。接続方式と設定例は [README の MCP 節](../README.md#mcp-servers) にある。
+
+サーバー設定の文字列を `env()`、`aws_ssm()`、`gcp_secret()` で展開できる。SSM Parameter Store は AWS SDK 既定の認証とリージョンを使い、復号を有効にする。Secret Manager は ADC を使う。
+
+## Webhook エンドポイント
+
+`serve` は `katabira.yml` の全 `endpoints` を起動前に準備し、各エンドポイントの DAG を検証する。各設定に `path` と `auth` を必須とし、`methods`、`tag`、`input`、`invocation`、`response` は省略できる。既定メソッドは POST。GET、POST、PUT、PATCH、DELETE を設定でき、OPTIONS には共通で応答する。
+
+ローカル HTTP サーバーではヘッダーを最大 10 秒で読み、`serve.read-timeout`（既定 30 秒）を本文を含むリクエスト全体に適用する。本文が 10 MiB を超えた場合は `413` を返す。 `serve.max-concurrent-runs`（既定 10）はプロセス内の実行数を制限する。同期実行とインメモリの非同期実行では、認証と入力の読み取り・検証が済んでから枠を取る。上限に達していれば実行を作らず `429` を返す。Cloud Tasks を使う非同期実行では、タスクの配信時に枠を取る。
+
+### 認証
+
+各エンドポイントは `auth.type` を必須とし、`bearer`、`basic`、`oidc`、`none` を選べる。認証なしで公開する場合も `type: none` を明示する。 `type` は設定されたリテラルを使う。その他の値の `env()` は起動時に展開し、未知のキーはエラーになる。認証方式の明示を求める理由は [ADR 0002](adr/0002-explicit-webhook-auth.md) に記載する。
+
+パスとメソッドの確認後、本文を読む前に認証する。OPTIONS は認証不要である。共有シークレットは長さを含め定数時間で比較する。認証に失敗したら `WWW-Authenticate` を含む `401` を返し、警告を記録する。
+
+OIDC は発行元、対象 audience、指定したクレームを検証する。 `iss`、`aud`、`exp`、`iat`、`nbf` 以外の呼び出し元を制限するクレームを一つ以上要求し、クレーム値を文字列で比較する。発行元の discovery は初回リクエスト時に行い、HTTP 通信のタイムアウトを 10 秒とする。discovery 中および discovery 失敗から 30 秒の間は `Retry-After` 付きの `503` を返す。discovery 後の鍵取得失敗は検証の失敗として `401` を返す。
+
+### 呼び出し方式とレスポンス
+
+`invocation` の既定値は `async`。非同期実行を受理すると `202` を返し、バックグラウンドで処理する。既定の `in-memory` 方式ではローカルは goroutine、Lambda は lambroutines の内部拡張を使う。プロファイルで `cloud-tasks` を選ぶと配信先で実行する。投入に失敗した場合は `500` を返す。
+
+`sync` は結果を待って応答する。クライアントが切断してもサーバーのコンテキストで実行を続け、終了まで実行枠を保持する。
+
+| 実行状態 | HTTP | 応答本文 |
+| --- | --- | --- |
+| `success` | `200` | `response.body` または空。 |
+| `failed` | `500` | 空。 |
+| `canceled` | `503` | 空。 |
+
+`response` を指定する場合は `content-type` と `body` の両方を必須とし、省略時は本文を空とする。本文テンプレートに渡すのは `output('id')`、`status('id')`、`run_id` に限る。非同期の本文は実行前にレンダリングするため `output()` と `status()` を使えない。使えない参照は起動時に検証する。成功後に本文のレンダリングに失敗した場合、HTTP 応答は `500` となり、実行記録は `success` のままとする。
+
+### Cloud Tasks での非同期実行
+
+プロファイルの `async.type` はリテラルで `in-memory`（既定）または `cloud-tasks` を指定する。Cloud Tasks を使う場合は `queue`、`service-account`、配信先の HTTPS の `url` を設定する。 `audience` の既定値は配信先 URL とする。そのパスは同じ `serve` が配信用に受け付け、Webhook エンドポイントのパスとは重複できない。Cloud Tasks のクライアントは `serve` 起動時に ADC で作る。 `validate` は設定の検証を行う。設定例と必要な権限は [README の Cloud Tasks 節](../README.md#async-runs-through-cloud-tasks) にある。
+
+- Cloud Run では `url` を省略できる。その場合は `K_SERVICE` とメタデータサーバーのプロジェクト番号・リージョンから決まる `run.app` のホストだけを受理し、配信パスを `/_katabira/tasks` に固定する。受付と配信の両方で `Host` を検証し、別のホストには `400` を返す。 `X-Forwarded-Host` と `Forwarded` は配信先の決定に使わない。
+- タスクには実行形式の版、run ID、エンドポイント、入力メディアタイプ、本文を含める。シリアライズ後のタスク本文が 1 MiB から 16 KiB を引いた上限を超えれば、run を作らず `413` を返す。タスクの作成はクライアントの切断から独立した 30 秒の制限で行う。作成が失敗と報告された場合、同じインスタンスで実行が始まっていないときに `failed` を記録する。
+- 配信では Google 発行の ID トークンの audience と、`service-account` に一致する `email` を検証する。配信の認証は各 Webhook の認証から独立しているので、配信用アカウントのトークンを取得できる主体は全非同期エンドポイントの run を開始できる。配信した run ID の形式、エンドポイントが非同期であること、入力がエンドポイントの契約に合うことも検証する。
+- 配信を受けたインスタンスが実行記録を作る。同じインスタンスですでに実行中の run と同じ ID は `409`、実行枠がなければ `429`、停止中やキャンセル時には `503` を返す。実行を終えて `success` または `failed` を記録した場合、同じインスタンスへの再配信を含めて `200` で応答する。 `200` を受け取れない配信はキューの上限まで再試行される。
+- 配信期限は 30 分。プラットフォームのリクエスト制限で早く切断される場合もある。実行記録はインスタンスごとに保持するため、別インスタンスへの再配信で同じ run が再実行されうる。
+
+### Lambda
+
+Ridge が HTTP イベントを渡し、同期 run は Lambda 呼び出し自体の制限時間に従う。実行環境は進行中の run が終わった後に次の呼び出しを取る。 `max-concurrent-runs` は Lambda 全体の同時実行数に適用されない。既定の `/tmp` の実行記録は実行環境とともに失われる。成果物をファイルに書くノードには書き込み可能な保存先が必要となる。
