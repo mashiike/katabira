@@ -3,6 +3,7 @@ package katabira
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -91,7 +92,6 @@ func TestParseRunStoreURI(t *testing.T) {
 		{uri: "s3://bucket/p?region=ap-northeast-1&endpoint=http://localhost:4566&use_path_style=true", bucket: "bucket", prefix: "p"},
 		{uri: "gs://bucket/runs", bucket: "bucket", prefix: "runs"},
 		{uri: "gcs://bucket/runs", wantErr: "s3:// or gs://"},
-		{uri: ".katabira/runs", wantErr: "KATABIRA_RUNS_DIR"},
 		{uri: "file:///tmp/runs", wantErr: "s3:// or gs://"},
 		{uri: "s3:///runs", wantErr: "<bucket>/<prefix>"},
 		{uri: "s3://bucket/a/../b", wantErr: "segment"},
@@ -140,6 +140,10 @@ func TestProjectConfigRunStoreRendersEnv(t *testing.T) {
 	}
 	if _, err := parseProjectConfig([]byte("config-version: v0\nrun:\n  store: gcs://bucket\n")); err == nil {
 		t.Fatal("gcs:// was accepted")
+	}
+	cfg, err = parseProjectConfig([]byte("config-version: v0\nrun:\n  store: path/to/run\n"))
+	if err != nil || cfg.Run.Store != "path/to/run" {
+		t.Fatalf("local run.store = %q, %v", cfg.Run.Store, err)
 	}
 }
 
@@ -317,5 +321,43 @@ func TestWebhookRunRecordsReachStore(t *testing.T) {
 	data, err := store.get(t.Context(), id, "run.json")
 	if err != nil || !strings.Contains(string(data), `"status": "success"`) {
 		t.Fatalf("stored run.json = %s, %v", data, err)
+	}
+}
+
+func TestRunStoreLocalPathHoldsRuns(t *testing.T) {
+	t.Setenv("KATABIRA_RUNS_DIR", filepath.Join(t.TempDir(), "ignored"))
+	project := writeProject(t, map[string]string{
+		"katabira.yml": "config-version: v0\nname: test\nrun:\n  store: path/to/run\n",
+		"nodes/a.sh":   "printf '{\"status\":\"success\",\"output\":1}' > \"$KATABIRA_RESULT_FILE\"\n",
+	})
+	if got, want := runArtifactsDirectory(project), filepath.Join(project, "path", "to", "run"); got != want {
+		t.Fatalf("runs directory = %q, want %q", got, want)
+	}
+	if err := runProject(t.Context(), project, strings.NewReader("request"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := os.ReadDir(filepath.Join(project, "path", "to", "run"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %v, %v", runs, err)
+	}
+	if _, err := os.Stat(filepath.Join(project, "path", "to", "run", runs[0].Name(), "nodes", "a", "result.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(os.Getenv("KATABIRA_RUNS_DIR")); !os.IsNotExist(err) {
+		t.Fatalf("KATABIRA_RUNS_DIR was used: %v", err)
+	}
+	var out strings.Builder
+	if err := cleanProject(project, false, &out); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := os.ReadDir(filepath.Join(project, "path", "to", "run")); err != nil || len(runs) != 0 {
+		t.Fatalf("after clean: %v, %v (%s)", runs, err, out.String())
+	}
+	abs := filepath.Join(t.TempDir(), "runs")
+	if err := os.WriteFile(filepath.Join(project, "katabira.yml"), []byte("config-version: v0\nname: test\nrun:\n  store: "+abs+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := runArtifactsDirectory(project); got != abs {
+		t.Fatalf("absolute runs directory = %q, want %q", got, abs)
 	}
 }

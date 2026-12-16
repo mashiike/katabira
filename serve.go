@@ -104,9 +104,14 @@ type preparedEndpoint struct {
 }
 
 // runArtifactsDirectory returns the directory that holds every run of project:
-// KATABIRA_RUNS_DIR when set (relative paths are under project), otherwise
-// /tmp/.katabira/runs on Lambda and <project>/.katabira/runs elsewhere.
+// run.store when it is a local path, then KATABIRA_RUNS_DIR when set
+// (relative paths are under project), otherwise /tmp/.katabira/runs on Lambda
+// and <project>/.katabira/runs elsewhere. With an object storage run.store it
+// is the local working copy of the runs.
 func runArtifactsDirectory(project string) string {
+	if dir := localRunStore(project); dir != "" {
+		return dir
+	}
 	root := os.Getenv("KATABIRA_RUNS_DIR")
 	switch {
 	case root == "" && lambroutines.OnLambdaRuntime():
