@@ -7,9 +7,11 @@ require (
 	github.com/Songmu/skillsmith v0.2.0
 	github.com/alecthomas/kong v1.17.0
 	github.com/anthropics/anthropic-sdk-go v1.84.0
+	github.com/aws/aws-lambda-go v1.55.1
 	github.com/aws/aws-sdk-go-v2 v1.51.0
 	github.com/aws/aws-sdk-go-v2/config v1.34.1
 	github.com/aws/aws-sdk-go-v2/service/bedrockagentcore v1.65.0
+	github.com/aws/aws-sdk-go-v2/service/sqs v1.55.1
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.1
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.1
 	github.com/coreequip/mermaidascii v0.3.1
@@ -38,7 +40,6 @@ require (
 	cloud.google.com/go v0.123.0 // indirect
 	cloud.google.com/go/auth v0.24.8 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
-	github.com/aws/aws-lambda-go v1.55.1 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.0 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.1 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.15 // indirect

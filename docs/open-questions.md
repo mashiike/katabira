@@ -18,9 +18,9 @@
 
 ### 実行基盤ごとのキューと Lambda の実行記録
 
-- 決まっていないこと — Cloud Tasks を使う構成以外でも非同期 run に永続キューが要るか。Lambda の実行環境をまたいで run 記録を保持する場合にどこへどう保存するか。
+- 決まっていないこと — Cloud Tasks と SQS 以外の実行基盤でも非同期 run に永続キューが要るか。Lambda の実行環境をまたいで run 記録を保持する場合にどこへどう保存するか。
 - 論点になる理由 — 実行環境が終了すると一時領域の記録を読めなくなる。キューや別の保存先を導入する場合は、受理と記録の順序、再配信、書き込みが必要なノードの扱いが関係する。
-- 関係する仕様 — [Cloud Tasks](design.md#cloud-tasks-での非同期実行)、[Lambda](design.md#lambda)、[実行記録と再開](design.md#実行記録と再開)
+- 関係する仕様 — [Cloud Tasks](design.md#cloud-tasks-での非同期実行)、[SQS](design.md#amazon-sqs-での非同期実行)、[Lambda](design.md#lambda)、[実行記録と再開](design.md#実行記録と再開)
 
 ## ノード出力と実行制御
 

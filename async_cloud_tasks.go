@@ -1,18 +1,14 @@
 package katabira
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,12 +17,6 @@ import (
 
 	"cloud.google.com/go/compute/metadata"
 	"google.golang.org/api/cloudtasks/v2"
-	"gopkg.in/yaml.v3"
-)
-
-const (
-	asyncTypeInMemory   = "in-memory"
-	asyncTypeCloudTasks = "cloud-tasks"
 )
 
 // googleIDTokenIssuer is the issuer of the OIDC tokens Cloud Tasks attaches
@@ -52,10 +42,7 @@ const cloudTasksCreateTimeout = 30 * time.Second
 // receives deliveries.
 const cloudRunDeliveryPath = "/_katabira/tasks"
 
-var (
-	errRunTooLargeForCloudTasks = errors.New("request is too large to send through Cloud Tasks")
-	errInvalidDeliveryHost      = errors.New("request Host cannot address Cloud Tasks deliveries")
-)
+var errInvalidDeliveryHost = errors.New("request Host cannot address Cloud Tasks deliveries")
 
 // deliveryHostPattern matches a lower-case DNS name, checked on the host
 // built from the metadata server's answers.
@@ -119,59 +106,7 @@ type cloudTasksRunDelivery struct {
 	authenticator   deliveryAuthenticator
 	creator         cloudTasksTaskCreator
 
-	mu        sync.Mutex
-	executing map[string]bool
-}
-
-// cloudTasksRunMessage is the body of a task: one accepted run, with its
-// input, so that any instance of the service can execute it. A delivery
-// whose run-format-version differs from this katabira's is refused.
-type cloudTasksRunMessage struct {
-	RunFormatVersion string `json:"run-format-version"`
-	RunID            string `json:"run-id"`
-	Endpoint         string `json:"endpoint"`
-	InputMediaType   string `json:"input-media-type"`
-	Input            []byte `json:"input"`
-}
-
-// prepareCloudTasksRunDelivery reads the profile's async section. It returns
-// nil when async runs execute in memory, the default when the section is
-// missing. type is read as written, like auth.type; every other value is
-// rendered with env().
-func prepareCloudTasksRunDelivery(section *yaml.Node, endpointPaths []string, runTimeout time.Duration) (*cloudTasksRunDelivery, error) {
-	if section == nil || section.Kind == 0 || section.Tag == "!!null" {
-		return nil, nil
-	}
-	var header struct {
-		Type string `yaml:"type"`
-	}
-	if err := section.Decode(&header); err != nil {
-		return nil, fmt.Errorf("async: %w", err)
-	}
-	settings, err := newRenderedSettings(section)
-	if err != nil {
-		return nil, fmt.Errorf("async %w", err)
-	}
-	switch header.Type {
-	case asyncTypeInMemory:
-		var s struct {
-			Type string `yaml:"type"`
-		}
-		if err := settings.Decode(&s); err != nil {
-			return nil, fmt.Errorf("async: %w", err)
-		}
-		return nil, nil
-	case asyncTypeCloudTasks:
-		d, err := newCloudTasksRunDelivery(settings, endpointPaths, os.Getenv("K_SERVICE"))
-		if err != nil {
-			return nil, fmt.Errorf("async type %s: %w", asyncTypeCloudTasks, err)
-		}
-		if runTimeout == 0 || runTimeout >= cloudTasksDispatchDeadline {
-			slog.Warn("runs that reach the Cloud Tasks dispatch deadline are delivered again; set run.timeout below it", "run_timeout", runTimeout.String(), "dispatch_deadline", cloudTasksDispatchDeadline.String())
-		}
-		return d, nil
-	}
-	return nil, fmt.Errorf("async.type must be one of %s, %s", asyncTypeInMemory, asyncTypeCloudTasks)
+	deliveredRuns
 }
 
 // newCloudTasksRunDelivery builds the delivery from the rendered settings.
@@ -236,7 +171,6 @@ func newCloudTasksRunDelivery(settings renderedSettings, endpointPaths []string,
 		audience:       audience,
 		serviceAccount: s.ServiceAccount,
 		authenticator:  &oidcAuth{issuer: googleIDTokenIssuer, audience: audience, claims: map[string]string{"email": s.ServiceAccount}},
-		executing:      map[string]bool{},
 	}, nil
 }
 
@@ -313,7 +247,7 @@ func (d *cloudTasksRunDelivery) deliveryTarget(host string) (target, audience st
 // delivered, and the delivery takes the execution slot.
 func (d *cloudTasksRunDelivery) executesOnSubmit() bool { return false }
 
-// checkSubmittable returns an error wrapping errRunTooLargeForCloudTasks when
+// checkSubmittable returns an error wrapping errRunTooLargeForQueue when
 // the task for job would exceed the Cloud Tasks size limit, and one wrapping
 // errInvalidDeliveryHost when no delivery URL can be made from its Host.
 func (d *cloudTasksRunDelivery) checkSubmittable(job acceptedRun) error {
@@ -325,23 +259,7 @@ func (d *cloudTasksRunDelivery) checkSubmittable(job acceptedRun) error {
 }
 
 func encodeCloudTasksRunMessage(job acceptedRun) ([]byte, error) {
-	if len(job.body) > cloudTasksMaxMessageBytes {
-		return nil, fmt.Errorf("%w: the request body is %d bytes, over %d", errRunTooLargeForCloudTasks, len(job.body), cloudTasksMaxMessageBytes)
-	}
-	message, err := json.Marshal(cloudTasksRunMessage{
-		RunFormatVersion: runFormatVersion,
-		RunID:            job.id,
-		Endpoint:         job.endpoint,
-		InputMediaType:   job.mediaType,
-		Input:            job.body,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode task: %w", err)
-	}
-	if len(message) > cloudTasksMaxMessageBytes {
-		return nil, fmt.Errorf("%w: the task body would be %d bytes, over %d", errRunTooLargeForCloudTasks, len(message), cloudTasksMaxMessageBytes)
-	}
-	return message, nil
+	return encodeAsyncRunMessage(job, cloudTasksMaxMessageBytes, "a Cloud Tasks task")
 }
 
 // submit adds one task for job. Adding it ignores the cancellation of ctx,
@@ -375,100 +293,9 @@ func (d *cloudTasksRunDelivery) submit(ctx context.Context, job acceptedRun, rel
 	return nil
 }
 
-// startExecuting records that id executes in this process, through a
-// delivery or a sync request. It returns false when the run is already
-// executing here.
-func (d *cloudTasksRunDelivery) startExecuting(id string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.executing[id] {
-		return false
-	}
-	d.executing[id] = true
-	return true
-}
-
-func (d *cloudTasksRunDelivery) finishExecuting(id string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	delete(d.executing, id)
-}
-
-// recordSubmitFailure marks a run failed after its task creation was
-// reported as failed, unless a delivery of the task has already started the
-// run here: the task may exist even though creating it returned an error.
-func (d *cloudTasksRunDelivery) recordSubmitFailure(runDir, id, tag string, submitErr error) {
-	if !d.startExecuting(id) {
-		return
-	}
-	defer d.finishExecuting(id)
-	_, err := os.Stat(filepath.Join(runDir, "selection.json"))
-	if err == nil {
-		return
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		slog.Error("cannot check whether a run started; leaving its status", "run_id", id, "error", err)
-		return
-	}
-	writeFinalRunStatus(runDir, id, "failed", tag, submitErr)
-}
-
-// decodeDelivery reads one delivered task and checks it like the webhook
-// checks a request: the run ID, an async endpoint of this server, and the
-// input against that endpoint's input.
+// decodeDelivery reads one delivered task; see decodeAsyncRunMessage.
 func (d *cloudTasksRunDelivery) decodeDelivery(server *preparedServer, body []byte) (preparedEndpoint, acceptedRun, error) {
-	var message cloudTasksRunMessage
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&message); err != nil {
-		return preparedEndpoint{}, acceptedRun{}, fmt.Errorf("decode task: %w", err)
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return preparedEndpoint{}, acceptedRun{}, fmt.Errorf("decode task: data after the message")
-	}
-	if message.RunFormatVersion != runFormatVersion {
-		return preparedEndpoint{}, acceptedRun{}, fmt.Errorf("task run-format-version is %q, want %q", message.RunFormatVersion, runFormatVersion)
-	}
-	if !runIDPattern.MatchString(message.RunID) {
-		return preparedEndpoint{}, acceptedRun{}, fmt.Errorf("task run-id %q is not a run ID", message.RunID)
-	}
-	ep, ok := server.endpoint(message.Endpoint)
-	if !ok || ep.config.Invocation != invocationAsync {
-		return preparedEndpoint{}, acceptedRun{}, fmt.Errorf("task endpoint %q is not an async endpoint", message.Endpoint)
-	}
-	if _, err := checkRunInput(ep, message.InputMediaType, message.Input); err != nil {
-		return preparedEndpoint{}, acceptedRun{}, fmt.Errorf("task input for %s: %w", message.Endpoint, err)
-	}
-	return ep, acceptedRun{id: message.RunID, endpoint: message.Endpoint, mediaType: message.InputMediaType, body: message.Input}, nil
-}
-
-// settledRunStatus returns "success" or "failed" when the run executed on
-// this instance and ended so; a redelivery of it is not run again. It
-// returns "" for a run that never started here (no selection.json), such as
-// one whose task creation was reported as failed, and for a canceled run.
-func settledRunStatus(runDir string) (string, error) {
-	if _, err := os.Stat(filepath.Join(runDir, "selection.json")); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
-		return "", err
-	}
-	data, err := os.ReadFile(filepath.Join(runDir, "run.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	var record struct {
-		Status string `json:"status"`
-	}
-	if err := json.Unmarshal(data, &record); err != nil {
-		return "", fmt.Errorf("read run.json: %w", err)
-	}
-	if record.Status == "success" || record.Status == "failed" {
-		return record.Status, nil
-	}
-	return "", nil
+	return decodeAsyncRunMessage(server, body)
 }
 
 // serveDelivery executes a run that Cloud Tasks delivered and answers when
@@ -479,7 +306,7 @@ func settledRunStatus(runDir string) (string, error) {
 // and also a delivery that can never run (400, 401), until the queue's retry
 // limit. A run already settled on this instance is answered 200 without
 // running.
-func (d *cloudTasksRunDelivery) serveDelivery(serverCtx context.Context, w http.ResponseWriter, r *http.Request, server *preparedServer, work *sync.WaitGroup, slots chan struct{}) {
+func (d *cloudTasksRunDelivery) serveDelivery(serverCtx context.Context, w http.ResponseWriter, r *http.Request, server *preparedServer, work *sync.WaitGroup) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -519,52 +346,22 @@ func (d *cloudTasksRunDelivery) serveDelivery(serverCtx context.Context, w http.
 		http.Error(w, "invalid task", http.StatusBadRequest)
 		return
 	}
-	if serverCtx.Err() != nil {
-		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
-		return
-	}
-	if !d.startExecuting(job.id) {
+	outcome, err := d.executeDelivered(serverCtx, server, work, ep, job)
+	switch outcome {
+	case deliveryDone:
+		w.WriteHeader(http.StatusOK)
+	case deliveryExecuting:
 		slog.Warn("cloud tasks delivered a run that is still executing", "run_id", job.id)
 		http.Error(w, "run is executing", http.StatusConflict)
-		return
-	}
-	defer d.finishExecuting(job.id)
-	runDir := runDirectory(ep.plan.project, job.id)
-	settled, err := settledRunStatus(runDir)
-	if err != nil {
-		slog.Error("cannot read delivered run", "run_id", job.id, "error", err)
-		http.Error(w, "cannot read run", http.StatusInternalServerError)
-		return
-	}
-	if settled != "" {
-		slog.Info("cloud tasks delivered a settled run", "run_id", job.id, "status", settled)
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	select {
-	case slots <- struct{}{}:
-	default:
+	case deliveryNoSlot:
 		slog.Warn("cloud tasks delivery deferred: too many concurrent runs", "run_id", job.id, "max_concurrent_runs", server.maxConcurrentRuns)
 		http.Error(w, "too many concurrent runs", http.StatusTooManyRequests)
-		return
-	}
-	work.Add(1)
-	status, err := func() (string, error) {
-		defer work.Done()
-		defer func() { <-slots }()
-		if err := saveAcceptedRun(runDir, job.body, ep.config.Tag); err != nil {
-			return "", err
-		}
-		status, _ := executeAcceptedRun(serverCtx, ep, job)
-		return status, nil
-	}()
-	switch {
-	case err != nil:
-		slog.Error("cannot save delivered run", "run_id", job.id, "error", err)
-		http.Error(w, "cannot save run", http.StatusInternalServerError)
-	case status == "canceled":
+	case deliveryStopping:
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+	case deliveryCanceled:
 		http.Error(w, "run canceled", http.StatusServiceUnavailable)
 	default:
-		w.WriteHeader(http.StatusOK)
+		slog.Error("cannot execute cloud tasks delivery", "run_id", job.id, "error", err)
+		http.Error(w, "cannot save run", http.StatusInternalServerError)
 	}
 }

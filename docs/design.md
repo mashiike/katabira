@@ -182,13 +182,23 @@ OIDC は発行元、対象 audience、指定したクレームを検証する。
 
 ### Cloud Tasks での非同期実行
 
-プロファイルの `async.type` はリテラルで `in-memory`（既定）または `cloud-tasks` を指定する。Cloud Tasks を使う場合は `queue`、`service-account`、配信先の HTTPS の `url` を設定する。 `audience` の既定値は配信先 URL とする。そのパスは同じ `serve` が配信用に受け付け、Webhook エンドポイントのパスとは重複できない。Cloud Tasks のクライアントは `serve` 起動時に ADC で作る。 `validate` は設定の検証を行う。設定例と必要な権限は [README の Cloud Tasks 節](../README.md#async-runs-through-cloud-tasks) にある。
+プロファイルの `async.type` はリテラルで `in-memory`（既定）、`cloud-tasks`、`sqs` のいずれかを指定する。Cloud Tasks を使う場合は `queue`、`service-account`、配信先の HTTPS の `url` を設定する。 `audience` の既定値は配信先 URL とする。そのパスは同じ `serve` が配信用に受け付け、Webhook エンドポイントのパスとは重複できない。Cloud Tasks のクライアントは `serve` 起動時に ADC で作る。 `validate` は設定の検証を行う。設定例と必要な権限は [README の Cloud Tasks 節](../README.md#async-runs-through-cloud-tasks) にある。
 
 - Cloud Run では `url` を省略できる。その場合は `K_SERVICE` とメタデータサーバーのプロジェクト番号・リージョンから決まる `run.app` のホストだけを受理し、配信パスを `/_katabira/tasks` に固定する。受付と配信の両方で `Host` を検証し、別のホストには `400` を返す。 `X-Forwarded-Host` と `Forwarded` は配信先の決定に使わない。
 - タスクには実行形式の版、run ID、エンドポイント、入力メディアタイプ、本文を含める。シリアライズ後のタスク本文が 1 MiB から 16 KiB を引いた上限を超えれば、run を作らず `413` を返す。タスクの作成はクライアントの切断から独立した 30 秒の制限で行う。作成が失敗と報告された場合、同じインスタンスで実行が始まっていないときに `failed` を記録する。
 - 配信では Google 発行の ID トークンの audience と、`service-account` に一致する `email` を検証する。配信の認証は各 Webhook の認証から独立しているので、配信用アカウントのトークンを取得できる主体は全非同期エンドポイントの run を開始できる。配信した run ID の形式、エンドポイントが非同期であること、入力がエンドポイントの契約に合うことも検証する。
 - 配信を受けたインスタンスが実行記録を作る。同じインスタンスですでに実行中の run と同じ ID は `409`、実行枠がなければ `429`、停止中やキャンセル時には `503` を返す。実行を終えて `success` または `failed` を記録した場合、同じインスタンスへの再配信を含めて `200` で応答する。 `200` を受け取れない配信はキューの上限まで再試行される。
 - 配信期限は 30 分。プラットフォームのリクエスト制限で早く切断される場合もある。実行記録はインスタンスごとに保持するため、別インスタンスへの再配信で同じ run が再実行されうる。
+
+### Amazon SQS での非同期実行
+
+`async.type: sqs` では `queue-url` に SQS キューの URL を設定する。受理した run はキューへ送り、同じ `katabira serve` が受け取って実行する。別のワーカーは要らない。クライアントは `serve` 起動時に AWS SDK の標準設定で作り、`GetQueueAttributes` でキューの `MaximumMessageSize` と `VisibilityTimeout` を読む。 `AWS_ENDPOINT_URL` と `AWS_ENDPOINT_URL_SQS` はローカルのエミュレーターに向けるために使える。設定例と必要な権限は [README の SQS 節](../README.md#async-runs-through-amazon-sqs) にある。
+
+- メッセージは Cloud Tasks のタスク本文と同じ形で、実行形式の版、run ID、エンドポイント、入力メディアタイプ、本文を含む。 `MaximumMessageSize` を超えるなら run を作らず `413` を返す。送信はクライアントの切断から独立した 30 秒の制限で行い、失敗が報告された場合の扱いは Cloud Tasks と同じとする。
+- 受け取り方は実行基盤で変わる。Lambda のハンドラーとして動く場合（Ridge の `AsLambdaHandler`）は、SQS のイベントソースマッピングが渡すバッチを処理し、それ以外のイベントは Ridge と同じく HTTP として扱う。それ以外ではプロセス内のワーカーがロングポーリングで受け取る。
+- 受け取ったメッセージの判定は Cloud Tasks の配信と共通とする。実行を終えて `success` または `failed` を記録した run（同じインスタンスで決着済みの再配信を含む）だけを確認済みとし、メッセージを削除する。実行中の重複、実行枠の不足、停止中、キャンセル、検証できないメッセージは削除せず、再配信に任せる。検証できないメッセージはキューの redrive policy でデッドレターキューへ移すことを想定する。
+- Lambda では `ReportBatchItemFailures` を有効にしたイベントソースマッピングを前提とし、削除しないメッセージを `batchItemFailures` で返す。可視性タイムアウトは関数のタイムアウトより長くする。ローカルのワーカーは、実行中のメッセージの可視性タイムアウトをその半分ごとに延長し、開始できなかったメッセージは 10 秒後に再び見えるようにする。
+- 送信元の Webhook 認証とは別に、キューへ送信できる主体は全非同期エンドポイントの run を開始できる。
 
 ### Lambda
 
