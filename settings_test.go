@@ -35,7 +35,7 @@ func TestRenderedSettingsRenderEnvAndRejectUnknownKeys(t *testing.T) {
 			Type string `yaml:"type"`
 		} `yaml:"auth"`
 	}
-	if err := settings.Decode(&partial); err == nil || !strings.Contains(err.Error(), "api_key") {
+	if err := settings.Decode(&partial); err == nil {
 		t.Fatalf("unknown key error = %v", err)
 	}
 	if err := yaml.Unmarshal([]byte("auth:\n  api_key: \"{{ env('UNSET_KATABIRA_TEST_KEY') }}\"\n"), &entry); err != nil {

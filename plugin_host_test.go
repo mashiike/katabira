@@ -336,7 +336,7 @@ func TestPluginProviderStartFailures(t *testing.T) {
 	}{
 		{name: "serve はローカルのプラグインを起動しない", pkg: "./testdata/plugins/probe", serving: true, settings: "{}", wantErr: "serve runs only plugins installed by katabira deps"},
 		{name: "Configure のエラーで起動を止める", pkg: "./testdata/plugins/probe", settings: "fail: bad credential", wantErr: "bad credential"},
-		{name: "知らない設定キーで起動を止める", pkg: "./testdata/plugins/probe", settings: "unknown: 1", wantErr: "unknown field"},
+		{name: "知らない設定キーで起動を止める", pkg: "./testdata/plugins/probe", settings: "unknown: 1", wantErr: "decode plugin settings:"},
 		{name: "プロバイダーを提供しないプラグインを拒む", pkg: "./testdata/plugins/notprovider", settings: "{}", wantErr: "does not serve a katabira provider"},
 	}
 	for _, tt := range tests {

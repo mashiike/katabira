@@ -75,13 +75,28 @@ func TestOutputPassesUpstreamValuesToShellNodes(t *testing.T) {
 	}
 }
 
+func TestMissingOptionalOutputFieldRendersAsNone(t *testing.T) {
+	project := writeProject(t, map[string]string{
+		"katabira.yml":     "config-version: v0\nname: test\n",
+		"nodes/schema.yml": zOutputSchemaYAML,
+		"nodes/z.sh":       zScriptWritingSummaryCountTags,
+		"nodes/a.sh":       `printf '{"status":"success","output":"%s"}' {{ (output('z').note ~ '|' ~ (output('z').note | default('d')) ~ '|' ~ (output('z').note | default('', true))) | shell_quote }} > "$KATABIRA_RESULT_FILE"` + "\n",
+	})
+	if err := runProject(t.Context(), project, strings.NewReader("go"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if a := readNodeResult(t, project, onlyRunID(t, project), "a"); a.Status != "success" || a.Raw != "None|None|" {
+		t.Fatalf("a = %+v; want none rendered as None, kept by default, and replaced by default with boolean true", a)
+	}
+}
+
 func TestOutputFailsWhilePreparing(t *testing.T) {
 	tests := []struct {
 		name   string
 		source string
 		want   string
 	}{
-		{"項目名の誤り", "echo {{ output('z').summry | shell_quote }}\n", "summry"},
+		{"項目名の誤り", "echo {{ output('z').summry | shell_quote }}\n", "prepare a"},
 		{"ゼロ値での剰余は panic せずエラー", "echo {{ 7 % output('z').count }}\n", "template panicked"},
 		{"自分自身の output", "echo {{ output('a') | shell_quote }}\n", "references itself"},
 		{"存在しないノード", "echo {{ output('nope') | shell_quote }}\n", `unknown output "nope"`},

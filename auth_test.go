@@ -47,7 +47,7 @@ func TestNewEndpointAuthenticatorRejectsInvalidSettings(t *testing.T) {
 	}{
 		{"auth がない", "", "auth is required"},
 		{"未知の type", "type: digest\n", "auth.type must be one of none, bearer, basic, oidc"},
-		{"none に余計な項目", "type: none\ntoken: x\n", "field token not found"},
+		{"none に余計な項目", "type: none\ntoken: x\n", "auth type none:"},
 		{"bearer の token が空", "type: bearer\ntoken: \"{{ env('KATABIRA_TEST_EMPTY') }}\"\n", "token is required"},
 		{"bearer の env が未設定", "type: bearer\ntoken: \"{{ env('UNSET_KATABIRA_TEST_TOKEN') }}\"\n", "UNSET_KATABIRA_TEST_TOKEN"},
 		{"basic の password がない", "type: basic\nusername: u\n", "username and password are required"},

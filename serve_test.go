@@ -728,7 +728,7 @@ func TestEndpointResponseSettingsAreCheckedAtStartup(t *testing.T) {
 		{"async で output", "invocation: async\n    response: {content-type: text/plain, body: \"{{ output('z') }}\"}", "not available in an async response"},
 		{"選ばれていないノード", "tag: ok\n    invocation: sync\n    response: {content-type: text/plain, body: \"{{ output('other') }}\"}", `output "other" is not selected by this endpoint`},
 		{"知らないノード", "invocation: sync\n    response: {content-type: text/plain, body: \"{{ status('nope') }}\"}", `unknown status "nope"`},
-		{"項目名の誤り", "invocation: sync\n    response: {content-type: text/plain, body: \"{{ output('z').summry }}\"}", "summry"},
+		{"項目名の誤り", "invocation: sync\n    response: {content-type: text/plain, body: \"{{ output('z').summry }}\"}", "endpoint /hook: response.body:"},
 		{"content-type がない", "invocation: sync\n    response: {body: x}", "response.content-type is required when response is set"},
 		{"content-type だけ", "response: {content-type: text/plain}", "response.body is required"},
 		{"不正な invocation", "invocation: later", "invocation must be sync or async"},

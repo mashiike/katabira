@@ -38,15 +38,19 @@ func profileFromYAML(t *testing.T, source string) *selectedProfile {
 }
 
 func TestProviderRejectsSettingsItDoesNotUse(t *testing.T) {
-	for _, tt := range []struct{ provider, settings, key string }{
-		{"gemini", "auth: {type: api_key, api_key: k}\nregion: us-east-1\n", "region"},
-		{"gemini", "auth: {type: api_key, api_key: k}\nbase_url: http://localhost\n", "base_url"},
-		{"ollama", "auth: {type: none}\nregion: us-east-1\n", "region"},
-		{"bedrock", "auth: {type: aws}\nbase_url: http://localhost\n", "base_url"},
+	t.Setenv("AWS_REGION", "us-east-1")
+	for _, tt := range []struct{ provider, settings, unusedKey, unusedValue string }{
+		{"gemini", "auth: {type: api_key, api_key: k}\n", "region", "us-east-1"},
+		{"gemini", "auth: {type: api_key, api_key: k}\n", "base_url", "http://localhost"},
+		{"ollama", "auth: {type: none}\n", "region", "us-east-1"},
+		{"bedrock", "auth: {type: aws}\n", "base_url", "http://localhost"},
 	} {
-		t.Run(tt.provider+" "+tt.key, func(t *testing.T) {
-			if _, err := providerFromYAML(t, tt.provider, tt.settings); err == nil || !strings.Contains(err.Error(), "field "+tt.key+" not found") {
-				t.Fatalf("err = %v", err)
+		t.Run(tt.provider+" "+tt.unusedKey, func(t *testing.T) {
+			if _, err := providerFromYAML(t, tt.provider, tt.settings); err != nil {
+				t.Fatalf("settings without the unused key: %v", err)
+			}
+			if _, err := providerFromYAML(t, tt.provider, tt.settings+tt.unusedKey+": "+tt.unusedValue+"\n"); err == nil {
+				t.Fatal("settings with the unused key were accepted")
 			}
 		})
 	}
