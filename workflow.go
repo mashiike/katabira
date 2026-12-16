@@ -42,6 +42,11 @@ type projectConfig struct {
 	Plugins pluginsConfig `yaml:"plugins"`
 	Run     struct {
 		Timeout time.Duration `yaml:"timeout"`
+		// Store is the URI of the object storage that keeps a copy of every
+		// run record, such as s3://bucket/prefix or gs://bucket/prefix, after
+		// env() is rendered. "" keeps run records only in the local run
+		// directory.
+		Store string `yaml:"store"`
 	} `yaml:"run"`
 
 	denyRules []permissionRule
@@ -451,6 +456,16 @@ func parseProjectConfig(data []byte) (projectConfig, error) {
 	if cfg.Run.Timeout < 0 {
 		return projectConfig{}, fmt.Errorf("run.timeout must be positive, got %s", cfg.Run.Timeout)
 	}
+	store, err := renderProfileValue(cfg.Run.Store)
+	if err != nil {
+		return projectConfig{}, fmt.Errorf("run.store: %w", err)
+	}
+	cfg.Run.Store = strings.TrimSpace(store)
+	if cfg.Run.Store != "" {
+		if _, err := parseRunStoreURI(cfg.Run.Store); err != nil {
+			return projectConfig{}, err
+		}
+	}
 	if err := cfg.Plugins.validate(); err != nil {
 		return projectConfig{}, err
 	}
@@ -488,6 +503,9 @@ type preparedProject struct {
 	tag         string
 	endpoint    string
 	inputSchema string
+	// store keeps a copy of the run records, or is nil when run.store is
+	// empty.
+	store runStore
 }
 
 func newRunID() (string, error) {
@@ -524,6 +542,9 @@ func runProjectWithTag(ctx context.Context, project string, input io.Reader, std
 	} else if runID == "." || runID == ".." || filepath.Base(runID) != runID {
 		return fmt.Errorf("invalid run ID %q", runID)
 	} else {
+		if err := fetchResumedRun(ctx, project, runID); err != nil {
+			return err
+		}
 		var err error
 		if endpoint, inputSchema, err = resumedEndpoint(project, runID); err != nil {
 			return err
@@ -536,6 +557,23 @@ func runProjectWithTag(ctx context.Context, project string, input io.Reader, std
 	plan.endpoint = endpoint
 	defer plan.profile.closeProviders()
 	return runPreparedProject(ctx, plan, input, mediaType, stdout, resumeID, runID)
+}
+
+// fetchResumedRun copies the records of run runID from run.store into its
+// local run directory, so that --resume continues the run wherever it ran.
+// Without run.store, or when the store has no such run, the local run
+// directory is used as it is.
+func fetchResumedRun(ctx context.Context, project, runID string) error {
+	cfg, err := loadProjectConfig(project)
+	if err != nil {
+		return err
+	}
+	store, err := openRunStore(ctx, cfg.Run.Store)
+	if err != nil {
+		return err
+	}
+	_, err = fetchRunRecords(ctx, store, runDirectory(project, runID))
+	return err
 }
 
 // resumedEndpoint returns the endpoint path that started run runID under
@@ -636,12 +674,16 @@ func prepareProject(ctx context.Context, project, profilesPath, profileName, tag
 		}
 	}
 	slices.Sort(providers)
+	store, err := openRunStore(ctx, cfg.Run.Store)
+	if err != nil {
+		return nil, err
+	}
 	if err := profile.buildProviders(ctx, providers); err != nil {
 		profile.closeProviders()
 		return nil, err
 	}
 	order, _ := topoOrder(nodes)
-	return &preparedProject{project: project, cfg: cfg, profile: profile, nodes: nodes, known: known, order: order, tag: tag, inputSchema: inputSchema}, nil
+	return &preparedProject{project: project, cfg: cfg, profile: profile, nodes: nodes, known: known, order: order, tag: tag, inputSchema: inputSchema, store: store}, nil
 }
 
 func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Reader, mediaType string, stdout io.Writer, resumeID, runID string) error {
@@ -665,6 +707,9 @@ func runPreparedProject(ctx context.Context, plan *preparedProject, input io.Rea
 		if err := os.WriteFile(filepath.Join(runDir, "input.txt"), body, 0600); err != nil {
 			return err
 		}
+		if err := syncRunRecords(ctx, plan.store, runDir, "input.txt"); err != nil {
+			return err
+		}
 	}
 	_, err := executePreparedProject(ctx, plan, body, mediaType, stdout, resumeID, runID, plan.tag != "")
 	return err
@@ -680,6 +725,9 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, body []b
 	runDir := runDirectory(project, runID)
 	if resumeID == "" {
 		if err := writeJSON(filepath.Join(runDir, "selection.json"), runSelection{RunFormatVersion: runFormatVersion, Tag: plan.tag, Nodes: order, InputMediaType: mediaType, Endpoint: plan.endpoint}); err != nil {
+			return nil, err
+		}
+		if err := syncRunRecords(ctx, plan.store, runDir, "selection.json"); err != nil {
 			return nil, err
 		}
 	} else {
@@ -770,6 +818,9 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, body []b
 		if err := writeJSON(filepath.Join(runDir, "state.json"), state); err != nil {
 			return nil, err
 		}
+		if err := syncRunRecords(ctx, plan.store, runDir, "state.json"); err != nil {
+			return nil, err
+		}
 		result := nodeResult{}
 		blocked := false
 		for _, dep := range n.Deps {
@@ -816,7 +867,13 @@ func executePreparedProject(ctx context.Context, plan *preparedProject, body []b
 		if err := writeJSON(filepath.Join(nodeDir, "result.json"), result); err != nil {
 			return nil, err
 		}
+		if err := syncNodeRecords(ctx, plan.store, runDir, id); err != nil {
+			return nil, err
+		}
 		if err := writeJSON(filepath.Join(runDir, "state.json"), state); err != nil {
+			return nil, err
+		}
+		if err := syncRunRecords(ctx, plan.store, runDir, "state.json"); err != nil {
 			return nil, err
 		}
 		logNodeResult(runID, id, n.Kind, result, time.Since(started), blocked)

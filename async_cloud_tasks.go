@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -397,12 +396,12 @@ func (d *cloudTasksRunDelivery) finishExecuting(id string) {
 // recordSubmitFailure marks a run failed after its task creation was
 // reported as failed, unless a delivery of the task has already started the
 // run here: the task may exist even though creating it returned an error.
-func (d *cloudTasksRunDelivery) recordSubmitFailure(runDir, id, tag string, submitErr error) {
+func (d *cloudTasksRunDelivery) recordSubmitFailure(store runStore, runDir, id, tag string, submitErr error) {
 	if !d.startExecuting(id) {
 		return
 	}
 	defer d.finishExecuting(id)
-	_, err := os.Stat(filepath.Join(runDir, "selection.json"))
+	_, err := readRunRecord(context.Background(), store, runDir, "selection.json")
 	if err == nil {
 		return
 	}
@@ -410,7 +409,7 @@ func (d *cloudTasksRunDelivery) recordSubmitFailure(runDir, id, tag string, subm
 		slog.Error("cannot check whether a run started; leaving its status", "run_id", id, "error", err)
 		return
 	}
-	writeFinalRunStatus(runDir, id, "failed", tag, submitErr)
+	writeFinalRunStatus(store, runDir, id, "failed", tag, submitErr)
 }
 
 // decodeDelivery reads one delivered task and checks it like the webhook
@@ -442,17 +441,18 @@ func (d *cloudTasksRunDelivery) decodeDelivery(server *preparedServer, body []by
 	return ep, acceptedRun{id: message.RunID, endpoint: message.Endpoint, mediaType: message.InputMediaType, body: message.Input}, nil
 }
 
-// settledRunStatus returns "success" or "failed" when the run executed on
-// this instance and ended so; a redelivery of it is not run again. It
-// returns "" for a run that never started here (no selection.json), such as
+// settledRunStatus returns "success" or "failed" when the run executed and
+// ended so; a redelivery of it is not run again. With run.store it reads the
+// records of every instance from store, otherwise only those of this instance.
+// It returns "" for a run that never started (no selection.json), such as
 // one whose task creation was reported as failed, and for a canceled run.
-func settledRunStatus(runDir string) (string, error) {
-	if _, err := os.Stat(filepath.Join(runDir, "selection.json")); errors.Is(err, os.ErrNotExist) {
+func settledRunStatus(ctx context.Context, store runStore, runDir string) (string, error) {
+	if _, err := readRunRecord(ctx, store, runDir, "selection.json"); errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	} else if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(filepath.Join(runDir, "run.json"))
+	data, err := readRunRecord(ctx, store, runDir, "run.json")
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
@@ -530,7 +530,7 @@ func (d *cloudTasksRunDelivery) serveDelivery(serverCtx context.Context, w http.
 	}
 	defer d.finishExecuting(job.id)
 	runDir := runDirectory(ep.plan.project, job.id)
-	settled, err := settledRunStatus(runDir)
+	settled, err := settledRunStatus(r.Context(), ep.plan.store, runDir)
 	if err != nil {
 		slog.Error("cannot read delivered run", "run_id", job.id, "error", err)
 		http.Error(w, "cannot read run", http.StatusInternalServerError)
@@ -552,7 +552,7 @@ func (d *cloudTasksRunDelivery) serveDelivery(serverCtx context.Context, w http.
 	status, err := func() (string, error) {
 		defer work.Done()
 		defer func() { <-slots }()
-		if err := saveAcceptedRun(runDir, job.body, ep.config.Tag); err != nil {
+		if err := saveAcceptedRun(serverCtx, ep.plan.store, runDir, job.body, ep.config.Tag); err != nil {
 			return "", err
 		}
 		status, _ := executeAcceptedRun(serverCtx, ep, job)
