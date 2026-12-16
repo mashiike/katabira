@@ -102,6 +102,7 @@ permissions:
 
 run:
   timeout: 30m         # the longest one run may take; no limit when omitted
+  store: "{{ env('KATABIRA_RUN_STORE', '') }}"  # s3:// or gs:// URI that keeps a copy of run records; local only when empty
 ```
 
 Keys starting with `+` (`+provider`, `+model`, `+bash-envs`, `+tags`, `+timeout`) set config; other keys name the next directory or node. Deeper levels win.
@@ -468,7 +469,7 @@ profiles:
 - Accepting an async request takes no slot of `max-concurrent-runs`; a delivery does, and Cloud Tasks retries it later when no slot is free. Sync endpoints still take a slot when accepted. Because accepting is no longer limited by running runs, put async endpoints behind authentication: each accepted request writes its body to the accepting instance's run directory, which stays there when another instance executes the run (on Cloud Run, that directory is in memory). `katabira clean` removes run directories.
 - The request body travels in the task and is stored by Cloud Tasks until the task is delivered. A body that makes the task body larger than 1 MiB less 16 KiB (about 750 KiB of request body, since it is base64-encoded) gets `413` and creates no run.
 - katabira acknowledges a run that ends `success` or `failed` with HTTP `200`. A run canceled by shutdown can be delivered again and runs from the start. Cloud Tasks also retries deliveries that katabira refuses, until the queue's retry limit; when the limit is reached first, an accepted run never executes.
-- Cloud Tasks waits at most 30 minutes for a delivery, and the platform may close the request sooner (for example, the Cloud Run request timeout). Keep `run.timeout` below both: a run still executing when the delivery is closed is delivered again, and run records are kept on each instance, so another instance runs it a second time.
+- Cloud Tasks waits at most 30 minutes for a delivery, and the platform may close the request sooner (for example, the Cloud Run request timeout). Keep `run.timeout` below both: a run still executing when the delivery is closed is delivered again, and unless `run.store` is set, run records are kept on each instance, so another instance runs it a second time. With `run.store` a run that already ended is not run again, but a run still executing on one instance can still be started on another.
 
 ### Async runs through Amazon SQS
 
@@ -486,7 +487,7 @@ profiles:
 - `serve` uses the default AWS configuration and needs `sqs:SendMessage` and `sqs:GetQueueAttributes` on the queue; outside Lambda also `sqs:ReceiveMessage`, `sqs:DeleteMessage`, and `sqs:ChangeMessageVisibility`. `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_SQS` points it at a local emulator such as [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/) or ElasticMQ.
 - On Lambda, add the queue as an event source of the same function with `ReportBatchItemFailures` enabled; otherwise Lambda deletes the messages of runs that could not start. Set the queue's visibility timeout above the function timeout (AWS recommends six times it). An invocation with SQS records executes their runs concurrently, within `max-concurrent-runs`; any other invocation is an HTTP event, as with Ridge. `RIDGE_STREAMING_RESPONSE` is not supported with SQS.
 - Outside Lambda, `serve` receives up to as many messages as it has free slots, and extends the visibility of a running message by the queue's visibility timeout at half of it.
-- katabira deletes a message when its run ends `success` or `failed`, including a redelivery of a run already settled on the same instance. A run that cannot start (every slot taken, shutting down, already executing) or a message katabira cannot accept is left for redelivery; give the queue a redrive policy with a dead-letter queue so that such messages do not return forever.
+- katabira deletes a message when its run ends `success` or `failed`, including a redelivery of a run already settled on the same instance or, with `run.store`, on any instance. A run that cannot start (every slot taken, shutting down, already executing) or a message katabira cannot accept is left for redelivery; give the queue a redrive policy with a dead-letter queue so that such messages do not return forever.
 - The request body travels in the message. A body that makes the message larger than the queue's `MaximumMessageSize` gets `413` and creates no run.
 - Anyone who can send messages to the queue can start the workflow of any async endpoint without that endpoint's `auth`. Restrict `sqs:SendMessage` to the service.
 
@@ -572,7 +573,7 @@ On Lambda, `serve` accepts HTTP events through [Ridge](https://github.com/fujiwa
 
 Plugins run on Lambda as child processes of `serve`. Run `katabira deps --platform linux/arm64` (or `linux/amd64`) before packaging, and put the project with its `install-path` and `katabira.lock` in the function's .zip. You may leave out the `<os>_<arch>` directories of other platforms, but keep the function's directory whole: `serve` refuses an executable without the `.verified` file that `katabira deps` writes next to it. Local plugins cannot be used there.
 
-Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the execution environment. Set `KATABIRA_RUNS_DIR` to another writable directory if they must last; it must not contain the project.
+Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the execution environment. Set `run.store` to an S3 bucket so that they last (see [Keeping run records in object storage](#keeping-run-records-in-object-storage)).
 
 ## Run artifacts
 
@@ -588,6 +589,29 @@ Run artifacts go to `/tmp/.katabira/runs/` there, which disappears with the exec
 ```
 
 `KATABIRA_RUNS_DIR` moves the directory that holds the runs. `katabira clean` removes `.katabira/runs/`, or under `KATABIRA_RUNS_DIR` only the subdirectories that are runs.
+
+### Keeping run records in object storage
+
+`run.store` in `katabira.yml` names a bucket that keeps a copy of every run, for runs on Lambda or on several Cloud Run instances whose local directory does not last. It accepts `env()`, so one project can keep runs locally on your machine and in a bucket when deployed; an empty value keeps them only in the local directory.
+
+```yaml
+run:
+  store: "{{ env('KATABIRA_RUN_STORE', '') }}"
+# KATABIRA_RUN_STORE=s3://my-bucket/katabira/runs
+# KATABIRA_RUN_STORE=gs://my-bucket/katabira/runs
+```
+
+| Scheme | Credentials | URI query |
+| --- | --- | --- |
+| `s3://<bucket>/<prefix>` | the AWS SDK's default chain | `region`, `endpoint` (an S3-compatible service or emulator), `use_path_style` |
+| `gs://<bucket>/<prefix>` | Application Default Credentials; `STORAGE_EMULATOR_HOST` selects an emulator | none |
+
+Each record is stored at `<prefix>/<run-id>/<path>`, with the same paths as the local run directory, and the path in the URI is used as written. Nodes still run in the local run directory, so `ref()` keeps giving shell nodes a file path. A record is copied to the store when it is written: the request and `run.json` when the run is accepted, `selection.json` when it starts, `state.json` as nodes change, every file of a node when it finishes (its `result.json` last), and the final `run.json`. A run fails if a record cannot be stored.
+
+- `katabira run --resume <run-id>` first copies the run from the store into the local run directory, so a run can be resumed on another machine.
+- On Cloud Tasks delivery, a run that the store records as `success` or `failed` gets `200` on any instance and is not run again.
+- `katabira clean` removes only local copies. Expire old runs with the bucket's lifecycle rules.
+- The bucket holds requests and node outputs. Give it to katabira alone, and keep its credentials away from nodes that should not read other runs: a Skill's file rules cover the local run directory but not the bucket.
 
 ## Known limitations
 

@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -117,12 +116,12 @@ func (d *deliveredRuns) finishExecuting(id string) {
 // reported as failed, unless a delivery of the message has already started
 // the run here: the message may exist even though sending it returned an
 // error.
-func (d *deliveredRuns) recordSubmitFailure(runDir, id, tag string, submitErr error) {
+func (d *deliveredRuns) recordSubmitFailure(store runStore, runDir, id, tag string, submitErr error) {
 	if !d.startExecuting(id) {
 		return
 	}
 	defer d.finishExecuting(id)
-	_, err := os.Stat(filepath.Join(runDir, "selection.json"))
+	_, err := readRunRecord(context.Background(), store, runDir, "selection.json")
 	if err == nil {
 		return
 	}
@@ -130,20 +129,21 @@ func (d *deliveredRuns) recordSubmitFailure(runDir, id, tag string, submitErr er
 		slog.Error("cannot check whether a run started; leaving its status", "run_id", id, "error", err)
 		return
 	}
-	writeFinalRunStatus(runDir, id, "failed", tag, submitErr)
+	writeFinalRunStatus(store, runDir, id, "failed", tag, submitErr)
 }
 
-// settledRunStatus returns "success" or "failed" when the run executed on
-// this instance and ended so; a redelivery of it is not run again. It
-// returns "" for a run that never started here (no selection.json), such as
+// settledRunStatus returns "success" or "failed" when the run executed and
+// ended so; a redelivery of it is not run again. With run.store it reads the
+// records of every instance from store, otherwise only those of this instance.
+// It returns "" for a run that never started (no selection.json), such as
 // one whose message could not be sent, and for a canceled run.
-func settledRunStatus(runDir string) (string, error) {
-	if _, err := os.Stat(filepath.Join(runDir, "selection.json")); errors.Is(err, os.ErrNotExist) {
+func settledRunStatus(ctx context.Context, store runStore, runDir string) (string, error) {
+	if _, err := readRunRecord(ctx, store, runDir, "selection.json"); errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	} else if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(filepath.Join(runDir, "run.json"))
+	data, err := readRunRecord(ctx, store, runDir, "run.json")
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
@@ -194,7 +194,7 @@ func (d *deliveredRuns) executeDelivered(serverCtx context.Context, server *prep
 	}
 	defer d.finishExecuting(job.id)
 	runDir := runDirectory(ep.plan.project, job.id)
-	settled, err := settledRunStatus(runDir)
+	settled, err := settledRunStatus(serverCtx, ep.plan.store, runDir)
 	if err != nil {
 		return deliveryError, fmt.Errorf("read delivered run: %w", err)
 	}
@@ -211,7 +211,7 @@ func (d *deliveredRuns) executeDelivered(serverCtx context.Context, server *prep
 	work.Add(1)
 	defer work.Done()
 	defer func() { <-slots }()
-	if err := saveAcceptedRun(runDir, job.body, ep.config.Tag); err != nil {
+	if err := saveAcceptedRun(serverCtx, ep.plan.store, runDir, job.body, ep.config.Tag); err != nil {
 		return deliveryError, fmt.Errorf("save delivered run: %w", err)
 	}
 	if status, _ := executeAcceptedRun(serverCtx, ep, job); status == "canceled" {
