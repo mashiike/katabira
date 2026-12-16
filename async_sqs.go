@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -215,8 +216,12 @@ func (q *sqsRunQueue) handleEvent(serverCtx context.Context, server *preparedSer
 // Lambda.
 func (q *sqsRunQueue) poll(serverCtx context.Context, server *preparedServer, work *sync.WaitGroup) {
 	slots := server.runSlots()
+	// inFlight counts the received messages whose runs have not finished,
+	// including those that have not taken their slot yet, so that the next
+	// receive does not take more messages than there are slots.
+	var inFlight atomic.Int64
 	for serverCtx.Err() == nil {
-		free := min(cap(slots)-len(slots), sqsMaxReceiveMessages)
+		free := min(cap(slots)-len(slots), cap(slots)-int(inFlight.Load()), sqsMaxReceiveMessages)
 		if free <= 0 {
 			sleepContext(serverCtx, time.Second)
 			continue
@@ -236,8 +241,10 @@ func (q *sqsRunQueue) poll(serverCtx context.Context, server *preparedServer, wo
 		}
 		for _, message := range out.Messages {
 			work.Add(1)
+			inFlight.Add(1)
 			go func() {
 				defer work.Done()
+				defer inFlight.Add(-1)
 				q.receivePolled(serverCtx, server, work, message)
 			}()
 		}
