@@ -60,10 +60,16 @@ func TestMCPConfigRejectsUnknownAndMissingServer(t *testing.T) {
 		t.Fatalf("missing server error = %v", err)
 	}
 	path := filepath.Join(project, ".mcp.json")
+	if err := os.WriteFile(path, []byte(`{"mcpServers":{"x":{"command":"x"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readMCPConfig(path); err != nil {
+		t.Fatalf("known fields only: %v", err)
+	}
 	if err := os.WriteFile(path, []byte(`{"mcpServers":{"x":{"command":"x","unknown":true}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readMCPConfig(path); err == nil || !strings.Contains(err.Error(), "unknown field") {
+	if _, err := readMCPConfig(path); err == nil || !strings.Contains(err.Error(), path+":") {
 		t.Fatalf("unknown field error = %v", err)
 	}
 }

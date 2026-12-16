@@ -302,7 +302,7 @@ Node bodies are [Gonja](https://github.com/nikolalohinski/gonja) (Jinja-like) te
 | `shell_quote` | A filter that quotes a value for `/bin/sh`. |
 | `fromjson` | A filter that decodes a JSON text into its value, the reverse of `tojson`, such as an upstream output that is a string holding JSON. |
 
-Undefined variables are errors. `if`, `for`, `set`, and `raw` are available; `include`, `extends`, `import`, and `macro` are disabled. Wrap literal `{{ }}` in `{% raw %}`.
+Undefined variables are errors. `none`, such as a missing optional field or a JSON `null`, renders as `None`, as in Jinja2; `default` replaces only undefined values, so write `default('', true)` or test `is none` to turn `none` into something else. `for`, `length`, and comparisons such as `>` fail on `none`. `if`, `for`, `set`, and `raw` are available; `include`, `extends`, `import`, and `macro` are disabled. Wrap literal `{{ }}` in `{% raw %}`.
 
 Pass `output()` and `input()` values whole with `tojson`. Reading their fields, such as `input().channel`, works but is discouraged: it breaks when the upstream node or the request changes shape. Read the value inside the node instead, with `jq` in a shell node or in the instruction of a Skill node.
 

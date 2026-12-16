@@ -42,6 +42,20 @@ func (m *MockLLM) EXPECT() *MockLLMMockRecorder {
 	return m.recorder
 }
 
+// Capabilities mocks base method.
+func (m *MockLLM) Capabilities() model.Capabilities {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Capabilities")
+	ret0, _ := ret[0].(model.Capabilities)
+	return ret0
+}
+
+// Capabilities indicates an expected call of Capabilities.
+func (mr *MockLLMMockRecorder) Capabilities() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Capabilities", reflect.TypeOf((*MockLLM)(nil).Capabilities))
+}
+
 // GenerateContent mocks base method.
 func (m *MockLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	m.ctrl.T.Helper()

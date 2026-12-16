@@ -181,6 +181,10 @@ func gcloudIdentityToken(ctx context.Context) (string, error) {
 
 func (m *claudeWIFModel) Name() string { return m.name }
 
+func (*claudeWIFModel) Capabilities() model.Capabilities {
+	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
+}
+
 func (tokens *claudeWIFTokens) accessToken(ctx context.Context) (string, error) {
 	tokens.mu.Lock()
 	defer tokens.mu.Unlock()

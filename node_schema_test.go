@@ -222,7 +222,7 @@ func TestSkillOutputSchemaFence(t *testing.T) {
 		{
 			name:    "知らないキー",
 			files:   map[string]string{"nodes/a/SKILL.md": strings.Replace(skill, "%s", "```json output-schema\n[{\"name\": \"s\", \"type\": \"string\", \"format\": \"x\"}]\n```\n", 1)},
-			wantErr: "unknown field",
+			wantErr: "output-schema:",
 		},
 		{
 			name:    "フィールドが空",

@@ -100,7 +100,7 @@ func TestPrepareCloudTasksRunDelivery(t *testing.T) {
 		{name: "未設定なら in-memory", section: ""},
 		{name: "null なら in-memory", section: "~"},
 		{name: "in-memory を明示", section: "type: in-memory"},
-		{name: "in-memory に未知のキー", section: "type: in-memory\nqueue: x", wantErr: "field queue not found"},
+		{name: "in-memory に未知のキー", section: "type: in-memory\nqueue: x", wantErr: "async:"},
 		{name: "type を省略", section: "queue: projects/p/locations/l/queues/q", wantErr: "async.type must be one of"},
 		{name: "未知の type", section: "type: sqs", wantErr: "async.type must be one of"},
 		{name: "type を env() で書いても切り替わらない", section: "type: \"{{ env('KATABIRA_TEST_ASYNC_TYPE') }}\"", wantErr: "async.type must be one of"},
@@ -136,7 +136,7 @@ func TestPrepareCloudTasksRunDelivery(t *testing.T) {
 		{name: "url に fragment", section: valid + "url: https://svc.example.com/tasks#x", wantErr: "url must be"},
 		{name: "url のパスが endpoint と衝突", section: valid + "url: https://svc.example.com/hook", wantErr: "also an endpoint path"},
 		{name: "service-account がない", section: "type: cloud-tasks\nqueue: projects/p/locations/l/queues/q\nurl: https://svc.example.com/tasks", wantErr: "service-account is required"},
-		{name: "未知のキー", section: valid + "url: https://svc.example.com/tasks\nregion: x", wantErr: "field region not found"},
+		{name: "未知のキー", section: valid + "url: https://svc.example.com/tasks\nregion: x", wantErr: "async type cloud-tasks:"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -241,6 +241,10 @@ func (m *pluginModel) Name() string {
 	return m.name
 }
 
+func (*pluginModel) Capabilities() model.Capabilities {
+	return model.Capabilities{}
+}
+
 func (m *pluginModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	if m.plugin.client.Exited() {
 		return func(yield func(*model.LLMResponse, error) bool) {
