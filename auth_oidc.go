@@ -94,7 +94,7 @@ func (a *oidcAuth) idTokenVerifier(ctx context.Context) (*oidc.IDTokenVerifier, 
 		a.retryAt = time.Now().Add(oidcDiscoveryRetry)
 		return nil, fmt.Errorf("%w: discover OIDC issuer %s: %w", errAuthUnavailable, a.issuer, err)
 	}
-	a.verifier = provider.Verifier(&oidc.Config{ClientID: a.audience})
+	a.verifier = provider.Verifier(&oidc.Config{SkipClientIDCheck: true})
 	return a.verifier, nil
 }
 
@@ -102,6 +102,16 @@ func (a *oidcAuth) idTokenVerifier(ctx context.Context) (*oidc.IDTokenVerifier, 
 // error wrapping errAuthUnavailable while the issuer is not discovered. A
 // failure to fetch the issuer's keys after discovery is a verification error.
 func (a *oidcAuth) Authenticate(r *http.Request) error {
+	return a.authenticateFor(r, a.audience)
+}
+
+// authenticateFor verifies like Authenticate, with the token issued for
+// audience instead of the configured one, for a caller that knows the
+// audience only from the request.
+func (a *oidcAuth) authenticateFor(r *http.Request, audience string) error {
+	if audience == "" {
+		return fmt.Errorf("no audience to verify the ID token for")
+	}
 	raw, ok := bearerToken(r)
 	if !ok {
 		return fmt.Errorf("missing bearer token")
@@ -113,6 +123,9 @@ func (a *oidcAuth) Authenticate(r *http.Request) error {
 	token, err := verifier.Verify(r.Context(), raw)
 	if err != nil {
 		return fmt.Errorf("verify ID token: %w", err)
+	}
+	if !slices.Contains(token.Audience, audience) {
+		return fmt.Errorf("ID token is not issued for audience %s", audience)
 	}
 	var claims map[string]any
 	if err := token.Claims(&claims); err != nil {
