@@ -16,6 +16,8 @@ Put settled behavior in the design and remove the resolved question from the ope
 
 Keep work notes, discussion transcripts, attribution markers, dated decision logs, and agent-specific settings in local agent storage outside the committed project documentation. The release process owns [CHANGELOG.md](CHANGELOG.md).
 
+Before editing GLOSSARY.md or anything under docs/, including as part of a code change, read [update-project-docs](.agents/skills/update-project-docs/SKILL.md). Use [audit-project-docs](.agents/skills/audit-project-docs/SKILL.md) for a review or cleanup of the documentation as a whole.
+
 ## Check the contract before changing behavior
 
 Use the design to establish intended behavior. Check code and tests when describing what a release supports. If they disagree and the intended behavior is unclear, resolve the discrepancy before changing the contract.
