@@ -129,7 +129,7 @@ func (d *deliveredRuns) recordSubmitFailure(store runStore, runDir, id, tag stri
 		slog.Error("cannot check whether a run started; leaving its status", "run_id", id, "error", err)
 		return
 	}
-	writeFinalRunStatus(store, runDir, id, "failed", tag, submitErr)
+	_ = writeFinalRunStatus(store, runDir, id, "failed", tag, submitErr)
 }
 
 // settledRunStatus returns "success" or "failed" when the run executed and
@@ -194,13 +194,29 @@ func (d *deliveredRuns) executeDelivered(serverCtx context.Context, server *prep
 	}
 	defer d.finishExecuting(job.id)
 	runDir := runDirectory(ep.plan.project, job.id)
-	settled, err := settledRunStatus(serverCtx, ep.plan.store, runDir)
+	store := ep.plan.store
+	settled, err := settledRunStatus(serverCtx, store, runDir)
 	if err != nil {
 		return deliveryError, fmt.Errorf("read delivered run: %w", err)
 	}
 	if settled != "" {
 		slog.Info("queue delivered a settled run", "run_id", job.id, "status", settled)
 		return deliveryDone, nil
+	}
+	if store != nil {
+		// A previous delivery may have finished here but failed to publish
+		// run.json. Retry only the publication, not the DAG. The selection
+		// check excludes failures recorded before any delivery ran.
+		localStatus, err := settledRunStatus(serverCtx, nil, runDir)
+		if err != nil {
+			return deliveryError, fmt.Errorf("read local delivered run: %w", err)
+		}
+		if localStatus != "" {
+			if err := syncRunRecords(serverCtx, store, runDir, "run.json"); err != nil {
+				return deliveryError, fmt.Errorf("publish local delivered run result: %w", err)
+			}
+			return deliveryDone, nil
+		}
 	}
 	slots := server.runSlots()
 	select {
@@ -211,11 +227,15 @@ func (d *deliveredRuns) executeDelivered(serverCtx context.Context, server *prep
 	work.Add(1)
 	defer work.Done()
 	defer func() { <-slots }()
-	if err := saveAcceptedRun(serverCtx, ep.plan.store, runDir, job.body, ep.config.Tag); err != nil {
+	if err := saveAcceptedRun(serverCtx, store, runDir, job.body, ep.config.Tag); err != nil {
 		return deliveryError, fmt.Errorf("save delivered run: %w", err)
 	}
-	if status, _ := executeAcceptedRun(serverCtx, ep, job); status == "canceled" {
+	status, _, saveErr := executeAcceptedRun(serverCtx, ep, job)
+	if status == "canceled" {
 		return deliveryCanceled, nil
+	}
+	if saveErr != nil {
+		return deliveryError, fmt.Errorf("save delivered run result: %w", saveErr)
 	}
 	return deliveryDone, nil
 }

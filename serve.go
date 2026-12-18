@@ -131,30 +131,30 @@ func runDirectory(project, id string) string {
 // maxRequestBodyBytes is the largest webhook request body serve reads.
 const maxRequestBodyBytes = 10 << 20
 
-// writeFinalRunStatus records the final status of a webhook run in its run.json
-// and copies it to store. A failure to write is logged, because the run has
-// already finished.
-func writeFinalRunStatus(store runStore, runDir, id, status, tag string, runErr error) {
+// writeFinalRunStatus records the result locally before publishing it. A
+// delivery must not be acknowledged if either write failed.
+func writeFinalRunStatus(store runStore, runDir, id, status, tag string, runErr error) error {
 	record := map[string]any{"run-format-version": runFormatVersion, "status": status, "tag": tag}
 	if runErr != nil {
 		record["error"] = runErr.Error()
 	}
-	if err := writeJSON(filepath.Join(runDir, "run.json"), record); err != nil {
-		slog.Error("cannot save webhook result", "run_id", id, "error", err)
-		return
+	err := writeJSON(filepath.Join(runDir, "run.json"), record)
+	if err == nil {
+		err = syncRunRecords(context.Background(), store, runDir, "run.json")
 	}
-	if err := syncRunRecords(context.Background(), store, runDir, "run.json"); err != nil {
+	if err != nil {
 		slog.Error("cannot save webhook result", "run_id", id, "error", err)
 	}
+	return err
 }
 
 // recordRunPanic turns a panic in a webhook run into a failed run: it logs the
 // stack and marks run.json failed. Without it the panic would end the whole
 // serve process and every other run.
-func recordRunPanic(store runStore, runDir, id, tag string, recovered any) {
+func recordRunPanic(store runStore, runDir, id, tag string, recovered any) error {
 	err := fmt.Errorf("run panicked: %v", recovered)
 	slog.Error("webhook run panicked", "run_id", id, "error", err, "stack", string(debug.Stack()))
-	writeFinalRunStatus(store, runDir, id, "failed", tag, err)
+	return writeFinalRunStatus(store, runDir, id, "failed", tag, err)
 }
 
 func prepareServer(ctx context.Context, project, profilesPath, profileName string) (*preparedServer, error) {
@@ -522,11 +522,11 @@ func (s *preparedServer) endpoint(path string) (preparedEndpoint, bool) {
 	return preparedEndpoint{}, false
 }
 
-func executeAcceptedRun(ctx context.Context, ep preparedEndpoint, job acceptedRun) (status string, results map[string]nodeResult) {
+func executeAcceptedRun(ctx context.Context, ep preparedEndpoint, job acceptedRun) (status string, results map[string]nodeResult, saveErr error) {
 	runDir := runDirectory(ep.plan.project, job.id)
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			recordRunPanic(ep.plan.store, runDir, job.id, ep.config.Tag, recovered)
+			saveErr = recordRunPanic(ep.plan.store, runDir, job.id, ep.config.Tag, recovered)
 			status, results = "failed", nil
 		}
 	}()
@@ -540,8 +540,7 @@ func executeAcceptedRun(ctx context.Context, ep preparedEndpoint, job acceptedRu
 		status = "failed"
 		slog.Error("webhook run failed", "run_id", job.id, "error", err)
 	}
-	writeFinalRunStatus(ep.plan.store, runDir, job.id, status, ep.config.Tag, err)
-	return status, results
+	return status, results, writeFinalRunStatus(ep.plan.store, runDir, job.id, status, ep.config.Tag, err)
 }
 
 // newAsyncRunSubmitter returns the submitter the profile selects: the Cloud
@@ -569,7 +568,7 @@ func newInMemorySubmitter(serverCtx context.Context, server *preparedServer, wor
 		}
 		run := func(ctx context.Context) error {
 			defer release()
-			if status, _ := executeAcceptedRun(ctx, ep, job); status != "success" {
+			if status, _, _ := executeAcceptedRun(ctx, ep, job); status != "success" {
 				return fmt.Errorf("webhook run %s %s", job.id, status)
 			}
 			return nil
@@ -774,7 +773,8 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 			status, results := func() (string, map[string]nodeResult) {
 				defer work.Done()
 				defer release()
-				return executeAcceptedRun(serverCtx, ep, job)
+				status, results, _ := executeAcceptedRun(serverCtx, ep, job)
+				return status, results
 			}()
 			writeSyncRunResponse(w, ep, id, status, results)
 			return
@@ -784,7 +784,7 @@ func newWebhookHandler(serverCtx context.Context, server *preparedServer, work *
 			if d := server.deliveredRuns(); d != nil {
 				d.recordSubmitFailure(ep.plan.store, runDir, id, ep.config.Tag, err)
 			} else {
-				writeFinalRunStatus(ep.plan.store, runDir, id, "failed", ep.config.Tag, err)
+				_ = writeFinalRunStatus(ep.plan.store, runDir, id, "failed", ep.config.Tag, err)
 			}
 			http.Error(w, "cannot submit run", http.StatusInternalServerError)
 			return
