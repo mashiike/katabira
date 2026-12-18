@@ -1,5 +1,19 @@
 # Changelog
 
+## [v0.0.2](https://github.com/mashiike/katabira/compare/v0.0.1...v0.0.2) - 2026-12-18
+
+- Support Vertex AI with ADC in the Gemini provider by @mashiike in https://github.com/mashiike/katabira/pull/13
+- Add gcp_secret for MCP settings and shell nodes by @mashiike in https://github.com/mashiike/katabira/pull/15
+- refactor: make async webhook run submission replaceable by @mashiike in https://github.com/mashiike/katabira/pull/16
+- feat: run async webhook runs through Cloud Tasks by @mashiike in https://github.com/mashiike/katabira/pull/22
+- chore: upgrade all Go dependencies by @mashiike in https://github.com/mashiike/katabira/pull/23
+- docs: reorganize project documentation by @mashiike in https://github.com/mashiike/katabira/pull/24
+- Keep run records in object storage with run.store by @mashiike in https://github.com/mashiike/katabira/pull/26
+- feat: run async webhook runs through Amazon SQS by @mashiike in https://github.com/mashiike/katabira/pull/25
+- Accept a local directory in run.store by @mashiike in https://github.com/mashiike/katabira/pull/27
+- docs: add documentation maintenance skills by @mashiike in https://github.com/mashiike/katabira/pull/29
+- Do not acknowledge queued runs before saving their final status by @mashiike in https://github.com/mashiike/katabira/pull/28
+
 ## [v0.0.1](https://github.com/mashiike/katabira/commits/v0.0.1) - 2026-12-11
 
 - build(deps): Bump actions/setup-go from 6.5.0 to 7.1.0 by @dependabot[bot] in https://github.com/mashiike/katabira/pull/5
