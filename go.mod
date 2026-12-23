@@ -11,6 +11,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.51.0
 	github.com/aws/aws-sdk-go-v2/config v1.34.1
 	github.com/aws/aws-sdk-go-v2/service/bedrockagentcore v1.65.0
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.1
 	github.com/aws/aws-sdk-go-v2/service/sqs v1.55.1
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.1
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.1
@@ -27,7 +28,7 @@ require (
 	github.com/santhosh-tekuri/jsonschema v1.2.4
 	go.uber.org/mock v0.6.0
 	golang.org/x/net v0.65.0
-	google.golang.org/adk/v2 v2.10.0
+	google.golang.org/adk/v2 v2.11.0
 	google.golang.org/api v0.319.0
 	google.golang.org/genai v1.83.0
 	google.golang.org/grpc v1.86.0
@@ -50,7 +51,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.19 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.18 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.16.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.1 // indirect
